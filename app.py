@@ -11,7 +11,7 @@ from linebot.exceptions import InvalidSignatureError
 from linebot.models import MessageEvent, TextMessage, TextSendMessage
 
 # 匯入模擬倉模組
-from sim_portfolio import init_sim_db, process_simulation, PER_TRADE_AMOUNT, exit_label
+from sim_portfolio import init_sim_db, process_simulation, PER_TRADE_AMOUNT, exit_label, next_trading_day
 
 app = Flask(__name__)
 
@@ -21,7 +21,7 @@ app = Flask(__name__)
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get('LINE_CHANNEL_ACCESS_TOKEN', '').strip()
 LINE_CHANNEL_SECRET = os.environ.get('LINE_CHANNEL_SECRET', '').strip()
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
-FINMIND_TOKEN = os.environ.get('FINMIND_API_TOKEN', '').strip()
+FINMIND_TOKEN =os.environ.get('FINMIND_API_TOKEN', '').strip()
 
 line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
@@ -74,6 +74,13 @@ def get_report_by_date(date_key="LATEST"):
 # -----------------------------------------------------------------------------
 # 2. 模擬倉戰報生成邏輯 (固定投入小額金額測試，升級加入當前持倉總損益與勝率)
 # -----------------------------------------------------------------------------
+def fill_date(recommend_date):
+    """buy_date 記的是推薦日，實際以隔一個交易日開盤價成交，戰報顯示成交日 (MM-DD)"""
+    try:
+        return next_trading_day(datetime.datetime.strptime(recommend_date, '%Y-%m-%d').date()).strftime('%m-%d')
+    except Exception:
+        return recommend_date[5:]
+
 def get_sim_portfolio_report():
     """計算並組合模擬倉當前持股明細與歷史勝率戰報"""
     conn = get_db_connection()
@@ -137,7 +144,7 @@ def get_sim_portfolio_report():
 
                 hold_lines_temp.append(
                     f"🔹 {code} {name} ({st_type[:3]})\n"
-                    f"    📅 買入: {buy_date} | 成本: ${buy_price:.2f}\n"
+                    f"    📅 推薦 {buy_date[5:]} → {fill_date(buy_date)} 開盤買入 | 成本: ${buy_price:.2f}\n"
                     f"    📈 現價: ${curr_price:.2f} | 股數: {shares:,}股\n"
                     f"    👉 損益: {emoji} {sign}${pnl_dollars:,.0f} ({sign}{pnl_pct:.2f}%)"
                 )
@@ -190,7 +197,7 @@ def get_sim_portfolio_report():
                     shares = int(PER_TRADE_AMOUNT / bp) if bp > 0 else 0
                     pnl = shares * (sp_ - bp)
                     sign = "+" if pnl >= 0 else ""
-                    lines.append(f"  {code} {name} ({st_type[:3]}) {bd[5:]}→{sd[5:]} {sign}{ret:.2f}% ({sign}${pnl:,.0f})")
+                    lines.append(f"  {code} {name} ({st_type[:3]}) 買{fill_date(bd)}→賣{sd[5:]} {sign}{ret:.2f}% ({sign}${pnl:,.0f})")
             week_rets = [r[7] for r in week_closed]
             lines.append(f"本週勝率 {sum(r > 0 for r in week_rets) / len(week_rets) * 100:.0f}% | 平均 {sum(week_rets) / len(week_rets):+.2f}%")
 

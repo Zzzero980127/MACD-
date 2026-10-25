@@ -107,6 +107,14 @@ def is_trading_day(d):
     days = _TRADING_DAYS[d.year]
     return d.weekday() < 5 if not days else d.strftime('%Y-%m-%d') in days
 
+def next_trading_day(d):
+    """d 之後的第一個交易日 (最多往後找 20 天)，用來顯示推薦單的實際成交日"""
+    for i in range(1, 21):
+        nd = d + datetime.timedelta(days=i)
+        if is_trading_day(nd):
+            return nd
+    return d + datetime.timedelta(days=1)
+
 def market_data_ready(d, need_chip=False):
     """FinMind 是否已有 d 當天資料：日 K 官方約 17:30 更新 (以 0050 檢查)；
     need_chip=True 時再檢查三大法人 (官方約 20:00 更新，以 2330 檢查)。查詢失敗視為未就緒"""
@@ -571,11 +579,9 @@ def sync_to_google_sheets(summary):
             ]
             sheet.append_row(header)
 
+        # 同一結算日已寫過 (例如週五休市、週末補結算)：改為覆寫該列，讓週報以最新平倉結果為準
         target_date = summary.get("date", "")
-        for row in existing_rows:
-            if len(row) > 0 and row[0] == target_date:
-                print(f"ℹ️ [Google Sheets] 日期 {target_date} 已存在於試算表中，跳過重複寫入。", flush=True)
-                return
+        existing_idx = next((i for i, r in enumerate(existing_rows, start=1) if r and r[0] == target_date), None)
 
         # 🎯 3. 安全強制轉型，精準計算「策略期望報酬 (%)」
         avg_win = float(summary.get("avg_win", 0.0))
@@ -608,6 +614,10 @@ def sync_to_google_sheets(summary):
             beat_0050_str                                          # M: 是否擊敗 0050
         ]
 
+        if existing_idx:
+            sheet.update(range_name=f"A{existing_idx}:M{existing_idx}", values=[row])
+            print(f"♻️ [Google Sheets] 日期 {target_date} 已存在，覆寫第 {existing_idx} 列", flush=True)
+            return
         sheet.append_row(row)
         print(f"🎉 [Google Sheets] 成功寫入！策略期望報酬: {strategy_avg_return_pct:+.2f}% vs 0050: {benchmark_0050:+.2f}%", flush=True)
     except Exception as e:
@@ -666,8 +676,11 @@ def process_simulation():
         # -------------------------------------------------------------------------
         # A. 賣出邏輯 (精準執行 T+2 雙軌出場 + 🆕 RSI/KD 過熱出場)
         # -------------------------------------------------------------------------
+        # 🌀 週五休市 (颱風假 / 補假) 或週末才補跑：週五沒賣掉的持股以最後一個交易日收盤價結算，
+        # 避免拖到下週開盤 (可能已大跌) 才賣、算進下週
+        weekend_close = not trading and not data_pending and weekday >= 4
         cursor.execute("SELECT id, stock_code, stock_name, buy_price, buy_date FROM sim_trades WHERE status = 'HOLD';")
-        holding_stocks = cursor.fetchall() if trading else []
+        holding_stocks = cursor.fetchall() if (trading or weekend_close) else []
 
         for item in holding_stocks:
             trade_id, code, name, buy_price, buy_date_str = item
@@ -681,9 +694,14 @@ def process_simulation():
             if df is not None and len(df) >= 2:
                 curr_price = float(df.iloc[-1]['close'])
                 ret = ((curr_price - buy_price) / buy_price) * 100
+                sell_date_str = today_str
 
-                # 風控 / RSI·KD 鎖利 / MACD 減弱 先行判斷，再套用 T+2 日期強制清空規則
-                should_sell, exit_reason = check_exit_signal(df, ret)
+                if weekend_close:
+                    sell_date_str = df.iloc[-1]['date']
+                    should_sell, exit_reason = True, f"📅 週五休市，以最後交易日 ({sell_date_str}) 收盤價結算"
+                else:
+                    # 風控 / RSI·KD 鎖利 / MACD 減弱 先行判斷，再套用 T+2 日期強制清空規則
+                    should_sell, exit_reason = check_exit_signal(df, ret)
                 if not should_sell:
                     new_week = buy_dt.isocalendar()[:2] != now.isocalendar()[:2]
                     exit_reason = calendar_exit_reason(weekday, buy_weekday, new_week)
@@ -694,7 +712,7 @@ def process_simulation():
                         UPDATE sim_trades 
                         SET sell_date = %s, sell_price = %s, return_rate = %s, status = 'CLOSED', exit_reason = %s
                         WHERE id = %s;
-                    ''', (today_str, curr_price, ret, exit_reason, trade_id))
+                    ''', (sell_date_str, curr_price, ret, exit_reason, trade_id))
                     print(f"💰 [模擬賣出] {code} {name} | 買價: {buy_price} -> 賣價: {curr_price} | 報酬: {ret:+.2f}% | 原因: {exit_reason}", flush=True)
 
         # -------------------------------------------------------------------------
