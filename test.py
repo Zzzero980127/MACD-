@@ -381,5 +381,66 @@ class TestBacktest(unittest.TestCase):
         self.assertEqual(s["未平倉"], 1)
 
 
+class TestStockScore(unittest.TestCase):
+    """選股評分扣分機制 (數據為 2026/10/22 實際行情與法人買賣超)"""
+
+    @staticmethod
+    def frame(osc, closes, o, h, l, vol, vol_ma5, ma5, ma20):
+        """最後 4 天的指標；只有最後一天需要完整 K 棒"""
+        return pd.DataFrame({"OSC": osc, "DIF": [-0.5] * 4, "Close": closes, "Open": [closes[0]] * 3 + [o],
+                             "High": [closes[0]] * 3 + [h], "Low": [closes[0]] * 3 + [l],
+                             "Volume": [vol] * 4, "Vol_MA5": [vol_ma5] * 4, "MA5": [ma5] * 4, "MA20": [ma20] * 4})
+
+    def setUp(self):
+        import stock_score
+        self.ss = stock_score
+        self.saved = {k: getattr(stock_score, k) for k in ("FOREIGN_SELL_RATIO_PENALTY", "LONG_BLACK_BODY_RATIO",
+                                                            "VOLUME_NEEDS_RED", "GREEN_MIN_IMPROVE")}
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(self.ss, k, v)
+
+    def disable_penalties(self):
+        self.ss.FOREIGN_SELL_RATIO_PENALTY = None
+        self.ss.LONG_BLACK_BODY_RATIO = None
+        self.ss.VOLUME_NEEDS_RED = False
+        self.ss.GREEN_MIN_IMPROVE = None
+
+    def yuanjing(self):  # 6443 元晶：外資賣 4,377 張、開高走低收最低 -2.8%
+        df = self.frame([-0.279, -0.327, -0.217, -0.185], [25.55, 24.80, 26.75, 26.00],
+                        26.90, 27.45, 26.00, 16140469, 12120849, 25.75, 27.065)
+        return self.ss.score_stock(df, today_total=-4398.8, today_foreign=-4376.9, prev_foreign=-168.9)
+
+    def huanke(self):  # 2413 環科：漲停隔天爆量長黑 -4.69%，OSC 只從 -0.214 回到 -0.210
+        df = self.frame([-0.420, -0.503, -0.214, -0.210], [53.5, 52.4, 57.6, 54.9],
+                        59.5, 61.5, 54.2, 12800775, 4887152, 54.78, 53.705)
+        return self.ss.score_stock(df, today_total=490.5, today_foreign=464.0, prev_foreign=1303.0, today_trust=61.0)
+
+    def test_old_scoring_matches_report(self):
+        self.disable_penalties()
+        self.assertEqual(self.yuanjing()[0], 85)
+        self.assertEqual(self.huanke()[0], 100)
+
+    def test_yuanjing_penalized(self):
+        score, tags, _ = self.yuanjing()
+        self.assertEqual(score, 50 + 5 - 15 - 30 - 30)
+        self.assertTrue(any("外資賣超" in t for t in tags))
+        self.assertIn("⚠️長黑殺盤(-30分)", tags)
+        self.assertNotIn("🚀帶量攻擊", tags)
+
+    def test_huanke_penalized(self):
+        score, tags, _ = self.huanke()
+        self.assertEqual(score, 50 + 10 - 15 + 10 - 30)
+        self.assertIn("📉綠柱微縮(不加分)", tags)
+
+    def test_red_volume_day_keeps_bonus(self):
+        df = self.frame([-0.40, -0.50, -0.30, -0.20], [50.0, 49.0, 49.5, 51.0],
+                        49.6, 51.2, 49.4, 2_000_000, 1_000_000, 50.0, 50.5)
+        score, tags, _ = self.ss.score_stock(df, today_total=900, today_foreign=500, prev_foreign=-100, today_trust=50)
+        self.assertEqual(score, 50 + 20 + 10 + 10 + 10 + 10)
+        self.assertIn("🚀帶量攻擊", tags)
+
+
 if __name__ == "__main__":
     unittest.main()

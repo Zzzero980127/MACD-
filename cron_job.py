@@ -8,6 +8,7 @@ import psycopg2
 import fcntl  # Linux / Render 防重複執行鎖
 from linebot import LineBotApi
 from linebot.models import TextSendMessage
+import stock_score
 
 # 🤖 匯入模擬倉模組
 try:
@@ -192,46 +193,17 @@ def check_technical_pass(stock_info, current_idx, total_count):
         print(f"  ⚪ {prefix} [{stock_id} {stock_name}] K線天數不足 35 天，跳過", flush=True)
         return None
 
-    # MACD & 均線
-    exp1 = df['Close'].ewm(span=12, adjust=False).mean()
-    exp2 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['DIF'] = exp1 - exp2
-    df['MACD'] = df['DIF'].ewm(span=9, adjust=False).mean()
-    df['OSC'] = df['DIF'] - df['MACD']
-
-    df['MA5'] = df['Close'].rolling(window=5).mean()
-    df['MA20'] = df['Close'].rolling(window=20).mean()
-    df['Vol_MA5'] = df['Volume'].rolling(window=5).mean()
-
+    df = stock_score.add_indicators(df)
     latest = df.iloc[-1]
     prev1 = df.iloc[-2]
     prev2 = df.iloc[-3]
     prev3 = df.iloc[-4]
-
-    osc_today = float(latest['OSC'])
-    osc_p1 = float(prev1['OSC'])
     close_price = float(latest['Close'])
-    prev_close = float(prev1['Close'])
-    pct_change = ((close_price - prev_close) / prev_close) * 100
+    pct_change = stock_score.day_pct(df)
 
-    if osc_today <= osc_p1:
-        print(f"  🔍 {prefix} [{stock_id} {stock_name}] MACD 未轉折，淘汰", flush=True)
-        return None  
-
-    if pct_change > 6.5 or pct_change < -5.0:
-        print(f"  🔍 {prefix} [{stock_id} {stock_name}] 漲跌幅過大 ({pct_change:+.2f}%)，淘汰", flush=True)
-        return None  
-
-    # 🛑 上影線過長檢測（第一階段直接淘汰極端上影線）
-    high_p = float(latest['High'])
-    low_p = float(latest['Low'])
-    open_p = float(latest['Open'])
-    
-    total_range = high_p - low_p
-    upper_shadow = high_p - max(open_p, close_price)
-    
-    if total_range > 0 and (upper_shadow / total_range) > 0.60:
-        print(f"  🔍 {prefix} [{stock_id} {stock_name}] 衝高大砸盤(上影線過長: {(upper_shadow/total_range)*100:.1f}%)，淘汰", flush=True)
+    reject = stock_score.technical_reject_reason(df)
+    if reject:
+        print(f"  🔍 {prefix} [{stock_id} {stock_name}] {reject}，淘汰", flush=True)
         return None
 
     print(f"  🎯 {prefix} [{stock_id} {stock_name}] 通過初篩 (漲跌: {pct_change:+.2f}%)，入圍！", flush=True)
@@ -286,14 +258,8 @@ def fetch_chip_and_score(tech_data, market_major_map):
         if res_c.status_code == 200 and res_c.json().get("data"):
             df_c = pd.DataFrame(res_c.json()["data"])
             if not df_c.empty:
-                df_c['net_buy'] = (pd.to_numeric(df_c['buy'], errors='coerce').fillna(0) - pd.to_numeric(df_c['sell'], errors='coerce').fillna(0)) / 1000
-                
-                daily_total = df_c.groupby('date')['net_buy'].sum().reset_index(name='total_net')
-                foreign_df = df_c[df_c['name'].astype(str).str.contains('Foreign|外資', case=False)].groupby('date')['net_buy'].sum().reset_index(name='foreign_net')
-                trust_df = df_c[df_c['name'].astype(str).str.contains('Trust|投信', case=False)].groupby('date')['net_buy'].sum().reset_index(name='trust_net')
-                
-                daily_chip = daily_total.merge(foreign_df, on='date', how='left').merge(trust_df, on='date', how='left').fillna(0).sort_values('date')
-                
+                daily_chip = stock_score.daily_chip_table(df_c)
+
                 if daily_chip.iloc[-1]['date'] != now_tw().strftime("%Y-%m-%d"):
                     print(f"  ⚠️ [{stock_id} {stock_name}] 今日法人資料尚未更新，籌碼以 0 計算", flush=True)
                 elif len(daily_chip) >= 2:
@@ -307,99 +273,8 @@ def fetch_chip_and_score(tech_data, market_major_map):
     # 取得當日主力籌碼 (若批次查無則為 0)
     today_major = market_major_map.get(stock_id, 0.0)
 
-    # 策略計算與計分
-    dif_today = float(latest['DIF'])
-    osc_today = float(latest['OSC'])
-    osc_p1 = float(prev1['OSC'])
-    osc_p2 = float(prev2['OSC'])
-    osc_p3 = float(prev3['OSC'])
-    today_volume = float(latest['Volume'])
-    vol_ma5 = float(latest['Vol_MA5'])
-
-    osc_3day_declining = (osc_p3 > osc_p2) and (osc_p2 > osc_p1)
-    is_above_zero_axis = (osc_today > 0) or (dif_today > 0)
-    
-    if prev_foreign > 0:
-        foreign_surge_valid = (today_foreign >= prev_foreign * 3)
-    else:
-        foreign_surge_valid = (today_foreign > abs(prev_foreign))
-
-    # 洗盤突破需兼顧主力不可大賣
-    is_wash_breakout = (
-        is_above_zero_axis and 
-        osc_3day_declining and 
-        (osc_today > osc_p1) and 
-        foreign_surge_valid and 
-        (1.0 <= pct_change <= 5.5) and
-        (today_major >= 0)  # 確保主力沒有大倒貨
-    )
-
-    score = 50
-    tags = []
-
-    if osc_today > 0 and osc_p1 <= 0:
-        score += 15
-        tags.append("💥綠轉紅第1天(金叉形)")
-    elif osc_today < 0 and osc_p1 < 0:
-        if (osc_today > osc_p1) and (osc_p2 > osc_p1):
-            score += 30
-            tags.append("📉綠柱極限止跌V轉")
-        else:
-            score += 20
-            tags.append("📉綠柱止跌")
-    elif osc_today > 0 and osc_p1 > 0:
-        tags.append("🔥紅柱延伸")
-
-    if close_price >= float(latest['MA20']):
-        score += 10
-        tags.append("🛡️站上月線")
-    elif close_price > float(latest['MA5']):
-        score += 5
-        tags.append("⚡站上5日線")
-
-    if today_volume >= vol_ma5 * 1.2:
-        score += 10
-        tags.append("🚀帶量攻擊")
-
-    if today_total >= 10000:
-        score += 25
-        tags.append(f"⚡萬張爆買({round(today_total)}張)")
-    elif today_total >= 3000:
-        score += 15
-        tags.append(f"🔥法人大買({round(today_total)}張)")
-    elif today_total >= 800:
-        score += 10
-        tags.append(f"🔄法人買超({round(today_total)}張)")
-
-    if today_foreign > 0 and today_trust > 0:
-        score += 10
-        tags.append("🤝土洋同買")
-
-    # 🛑 新增：主力買賣超檢測機制 (解決對倒與倒貨問題)
-    if today_major < 0:
-        score -= 30
-        tags.append("⚠️主力倒貨(-30分)")
-    elif today_major > 0 and today_foreign > 0:
-        score += 15
-        tags.append(f"👑主力外資同買({round(today_major)}張)")
-
-    if is_wash_breakout:
-        score += 20
-        tags.append("⚡洗盤結束起漲")
-
-    # 🛑 中度上影線扣分機制
-    high_p = float(latest['High'])
-    low_p = float(latest['Low'])
-    open_p = float(latest['Open'])
-    
-    total_range = high_p - low_p
-    upper_shadow = high_p - max(open_p, close_price)
-    
-    if total_range > 0:
-        shadow_ratio = upper_shadow / total_range
-        if shadow_ratio >= 0.40:
-            score -= 30
-            tags.append("⚠️留長上影線(-30分)")
+    score, tags, is_wash_breakout = stock_score.score_stock(
+        tech_data["df"], today_total, today_foreign, prev_foreign, today_trust, today_major)
 
     return {
         "code": stock_id,
