@@ -9,6 +9,15 @@
 - 環境變數（在 Render 設定，不要寫進程式）：`FINMIND_API_TOKEN`、`DATABASE_URL`、`LINE_CHANNEL_ACCESS_TOKEN`、`GOOGLE_SHEETS_JSON`、`SPREADSHEET_KEY`。
 - cron-job.org 每天打 `/run-job` 觸發選股與模擬倉結算。
 
+## 多台電腦與本機環境
+- 使用者有兩台電腦都在用 Claude Code：公司桌機（ASUS 桌機，專案在 `C:\Users\user\OneDrive\MACD-`）和家裡筆電。**每個 Code 對話只能操作開它的那台電腦**，換台電腦要開新對話，靠這份 CLAUDE.md 接手。
+- 兩台之間**只透過 GitHub 交換程式碼**（push / pull）。桌機的專案在 OneDrive 裡，筆電同帳號會同步過去：筆電請另外 `git clone` 到 OneDrive 以外的資料夾，不要兩台同時改 OneDrive 那份。
+- 新電腦準備：Python 3.9 以上、Git。只跑撿煙頭篩選或回測只要 `pip install requests pandas`；完整網站才要 `pip install -r requirements.txt`。repo 是公開的，clone 不用登入，push 要 `gh auth login`（帳號 Zzzero980127）。
+- git 提交身分：`git config user.name "Zzzero980127"`、`git config user.email "319890756+Zzzero980127@users.noreply.github.com"`（GitHub 隱私信箱，跟歷史紀錄一致）。
+- FinMind token：**每台電腦由使用者自己貼**，Claude 不代為輸入金鑰：`setx FINMIND_API_TOKEN "token"`，設完要重開 PowerShell／Claude 對話才讀得到。token 跟 Render 上同一組，每小時 600 次，和線上 MACD 共用；一季回測約用 40～50 次。沒設 token 時用匿名額度（依網路位址算，少很多），連跑幾次就會 402 額度用完，約一小時恢復，不影響 Render。
+- 本機沒有 `DATABASE_URL`：撿煙頭的季快取不會用，每次即時抓（快取邏輯用 `--selftest` 裡的 SQLite 測）。
+- Windows 上跑 Python 的坑：程式會印 emoji，要先設 `PYTHONIOENCODING=utf-8`（PowerShell：`$env:PYTHONIOENCODING="utf-8"`）；PowerShell 的 `python -c "..."` 會吃掉引號，較長的測試碼寫成 .py 檔再跑；桌機沒裝 `lxml`，回測解析觀測站網頁用內建 `html.parser`，不需要裝。
+
 ## 策略一：MACD 波段（既有，主要）
 - `cron_job.py`：每日選股與 LINE 推播（資料來源 FinMind）
 - `stock_score.py`：選股評分（技術面初篩 + 籌碼評分 + 扣分機制），實盤與回測共用
@@ -37,7 +46,8 @@
   - 只用一般業財報：異業格式的控股公司（新纖、中纖、和泰車、三商，旗下有金融業務）不納入，網頁與回測一致
   - 地雷排除（2026-12 確認）：董監質押比 ≥ 30% 排除（質押比用每月更新的董監事持股明細 t187ap11 自己算：董事＋監察人設質股數 ÷ 目前持股；不用 t187ap09 彙總表，它停在 8/19 沒更新），其餘在表格顯示質押比；營業現金流近 3 個完整年度有 2 年以上為負就排除；存貨、應收不排除，改用上面的打折法判斷可撿
 - 回測：`python backtest_netnet.py 115 2`（用 115Q2 財報，公布期限後第一個交易日收盤買可撿、下一季期限前最後一個交易日收盤賣，含除權息，對照 0050）。篩選直接呼叫 `net_net.screen()`；財報從公開資訊觀測站舊版 mopsov 抓；賣出日沒成交就用前面最近的成交價
-  - 2026-12-03 跑 115Q2：可撿 0 檔（全部留現金 = 0%），0050 −3.71%；觀察 11 檔平均 −2.90%。只有一季，不能證明策略好壞
+  - 2026-12-03 跑 115Q2：可撿 0 檔（全部留現金 = 0%），0050 −3.71%；觀察 11 檔平均 −2.90%。只有一季，不能證明策略好壞。（之後改成只用一般業後重跑，篩選結果相同，但算報酬時 FinMind 匿名額度用完中斷，設好 token 後可再完整跑一次確認）
+  - 回測的限制：觀測站看不出誰逾期交財報，「逾期就排除」在回測用不上（略為樂觀）；質押只有最新一期彙總表，離買進日超過 31 天就不排質押
 - 測試：`python net_net.py --selftest`（離線假資料）；`python net_net.py`（真實資料，輸出 CSV）；欄位對不上時用 `--debug-fields`
 
 ## 撿煙頭待辦（依優先順序）
@@ -45,3 +55,8 @@
 2. ~~加入地雷排除~~（2026-12-03 完成：質押、現金流、存貨應收打折；存貨跌價損失免費資料沒有，移到第 4 項）
 3. 接上模擬倉：每季財報公布後更新一次名單，等權重，2～3 年不回歸就賣（時間停損），績效對照 0050
 4. AI 摘要：只針對最後入選的幾檔讀財報附註，整理成一頁重點與紅綠燈評分；影響買賣的關鍵數字一律用程式算，不採用 AI 讀出的數字。附註裡要特別檢查**存貨跌價損失**
+5. （提議過、使用者還沒決定）多季回測：把 `backtest_netnet.py` 改成連跑多季（例如 2019 年至今約 30 季），算總報酬、最大虧損、對照 0050。障礙：舊季的董監質押歷史抓不到，只能不排質押
+
+## 目前進度（2026-12-03）
+- 已 Merge 上線：地雷排除、季快取、背景更新（PR #4）；扣非控制權益、質押改每月明細（PR #5）
+- 等使用者 Merge：`netnet-nci-pledge` 分支上的回測程式、逾期未交排除／舊財報只放觀察、只用一般業、本段說明
