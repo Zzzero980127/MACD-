@@ -7,14 +7,19 @@
     淨流動資產 (NCAV) = 流動資產 − 負債總額 (全部負債，不只流動負債)
     每股 NCAV       = NCAV ÷ 股數
     P/NCAV          = 股價 ÷ 每股 NCAV
-    P/NCAV ≤ 0.67   → 「可撿」(葛拉漢原始標準：股價低於淨流動資產的 2/3)
-    P/NCAV ≤ 1.00   → 「觀察」(還不夠便宜，先放觀察名單)
+    打折後 P/NCAV ≤ 0.67 → 「可撿」(葛拉漢標準；打折 = 應收算 75%、存貨算 50%)
+    P/NCAV ≤ 1.00        → 「觀察」(還不夠便宜，先放觀察名單)
+    地雷排除：董監質押 ≥ 30%、營業現金流近 3 年有 2 年以上為負
+    (存貨跌價損失只寫在財報附註，程式還沒檢查)
 
 資料來源 (都是一次抓全市場的公開 API，不需要 token，不會被 FinMind 每小時次數卡住)：
     上市資產負債表  TWSE OpenAPI  t187ap07_L_ci  (一般業；金融保險業在別的表，等於自動排除)
     上櫃資產負債表  TPEx OpenAPI  mopsfin_t187ap07_O_ci
     上市/上櫃收盤價 TWSE STOCK_DAY_ALL / TPEx 上櫃收盤行情
     上市/上櫃基本資料 (產業別) t187ap03_L / mopsfin_t187ap03_O
+    上市/上櫃董監質押比 t187ap09_L / mopsfin_t187ap09_O
+    應收、存貨明細與現金流量表：FinMind (一檔一檔查，只查進觀察門檻的約 30 多檔；
+                               有 FINMIND_API_TOKEN 就帶上，和 MACD 共用每小時額度)
 
 單位處理：股數 = 股本 ÷ 面額 10 元。流動資產、負債、股本在同一張表、同一個單位，
           所以「每股 NCAV」算出來單位會互相抵銷，不管 API 給的是元還是仟元都正確。
@@ -26,8 +31,11 @@
     python net_net.py --selftest      # 不連網，用假資料驗證計算邏輯
 """
 
+import os
+import re
 import sys
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import pandas as pd
 
@@ -51,6 +59,18 @@ EXCLUDE_NON_10_PAR = True
 EXCLUDE_NAME_KEYWORDS = ["-創"]  # 創新板，資訊揭露與流動性不同，先排除
 MIN_AVG_LOTS = 0             # 當天成交量至少幾張 (0 = 不過濾，只在報表顯示)；單日量雜訊大，先觀察再決定
 
+# --- 地雷排除 (2026-12 新增，門檻使用者確認過) ---
+PLEDGE_MAX_PCT = 30.0        # 董監質押比 ≥ 30% 排除：大股東缺錢，股價一跌可能被斷頭賣壓；其餘在表格顯示質押比
+OCF_YEARS = 3                # 看最近幾個完整年度的營業現金流
+OCF_MAX_NEG_YEARS = 1        # 其中負的年數超過這個就排除 (3 年有 2 年以上為負 = 本業常在燒錢)
+# 葛拉漢打折法：只用來判斷「可撿」，「觀察」仍用原本的 NCAV
+#   打折後流動資產 = 流動資產 − 應收 × (1 − 0.75) − 存貨 × (1 − 0.5)
+#   應收帳款 (含應收票據) 收不回來的風險 → 算 75%；存貨變賣常要賤價 → 算 50%
+AR_KEEP = 0.75
+INV_KEEP = 0.50
+FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+FINMIND_WORKERS = 4          # 同時查幾檔；只查進入觀察門檻的股票 (約 30 多檔 × 2 次)，和 MACD 共用每小時額度
+
 OUTPUT_CSV = "net_net_list.csv"
 
 TWSE = "https://openapi.twse.com.tw/v1"
@@ -62,7 +82,10 @@ URLS = {
     "px_O":    f"{TPEX}/tpex_mainboard_daily_close_quotes",
     "info_L":  f"{TWSE}/opendata/t187ap03_L",
     "info_O":  f"{TPEX}/mopsfin_t187ap03_O",
+    "pledge_L": f"{TWSE}/opendata/t187ap09_L",        # 董監質押比 (依比例分組，每行「代號 名稱 比例」)
+    "pledge_O": f"{TPEX}/mopsfin_t187ap09_O",
 }
+TPEX_SWAGGER = "https://www.tpex.org.tw/openapi/swagger.json"  # 注意不在 /v1 底下 (/v1/swagger.json 回傳的是網頁)
 
 # API 欄位名稱候選 (中英文 API 命名不一，依序比對，找不到就用 --debug-fields 看實際名稱再補)
 F_CODE = ["公司代號", "Code", "SecuritiesCompanyCode", "CompanyCode"]
@@ -159,12 +182,104 @@ def load_industry(raw):
     return m
 
 
+_PLEDGE_LINE = re.compile(r"^\s*([0-9A-Z]{4,6})\s+.*?\s([\d.]+)\s*$")
+
+
+def load_pledge(raw):
+    """董監質押比 {代號: 百分比}。原始資料依比例分組，公司欄位是多行文字「3040  遠見  99.36」"""
+    m = {}
+    for key in ("pledge_L", "pledge_O"):
+        for r in raw.get(key, []):
+            for v in r.values():
+                for line in str(v).splitlines():
+                    hit = _PLEDGE_LINE.match(line)
+                    if hit:
+                        m[hit.group(1)] = float(hit.group(2))
+    return m
+
+
+def _finmind_token():
+    return (os.environ.get("FINMIND_API_TOKEN") or os.environ.get("FINMIND_TOKEN", "")).strip()
+
+
+def _finmind(dataset, code, start_date):
+    token = _finmind_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    res = requests.get(FINMIND_URL, params={"dataset": dataset, "data_id": code, "start_date": start_date},
+                       headers=headers, timeout=30)
+    res.raise_for_status()
+    j = res.json()
+    if j.get("status") != 200:
+        raise RuntimeError(f"FinMind {j.get('status')}: {j.get('msg')}")
+    return j.get("data", [])
+
+
+def fetch_finmind_one(code, period_date):
+    """單一股票的明細：應收、存貨占流動資產比例，與近幾年全年營業現金流。
+    period_date = 對應證交所財報季的日期 (例如 2026-09-30)；FinMind 沒有那季就用最新一季。"""
+    today = datetime.date.today()
+    bs = _finmind("TaiwanStockBalanceSheet", code, f"{today.year - 1}-01-01")
+    dates = sorted({r["date"] for r in bs})
+    if not dates:
+        raise RuntimeError("FinMind 沒有資產負債表")
+    use = period_date if period_date in dates else dates[-1]
+    row = {r["type"]: r["value"] for r in bs if r["date"] == use}
+    ca = row.get("CurrentAssets") or 0
+    if ca <= 0:
+        raise RuntimeError("FinMind 流動資產為 0")
+    # 應收帳款、應收票據 (含關係人)；不含「其他應收款」
+    ar = sum(v or 0 for t, v in row.items()
+             if not t.endswith("_per") and ("AccountsReceivable" in t or "BillsReceivable" in t or "NotesReceivable" in t))
+    inv = row.get("Inventories") or 0
+
+    # 現金流量表是「當年累計」，12/31 那筆就是全年數字
+    cf = _finmind("TaiwanStockCashFlowsStatement", code, f"{today.year - OCF_YEARS - 1}-01-01")
+    ocf = {}
+    for t in ("NetCashInflowFromOperatingActivities", "CashFlowsFromOperatingActivities"):
+        for r in cf:
+            if r["type"] == t and r["date"].endswith("-12-31"):
+                ocf[int(r["date"][:4])] = r["value"]
+    years = sorted(ocf)[-OCF_YEARS:]
+    return {"ar_ratio": ar / ca, "inv_ratio": inv / ca, "fin_date": use,
+            "ocf": {y: ocf[y] for y in years}}
+
+
+def fetch_finmind_many(codes_periods):
+    """codes_periods: {代號: 財報季日期}。回傳 ({代號: 明細}, {代號: 錯誤訊息})"""
+    got, errs = {}, {}
+
+    def one(item):
+        code, pdate = item
+        try:
+            return code, fetch_finmind_one(code, pdate), None
+        except Exception as e:
+            return code, None, str(e)[:80]
+
+    with ThreadPoolExecutor(FINMIND_WORKERS) as ex:
+        for code, data, err in ex.map(one, codes_periods.items()):
+            if data:
+                got[code] = data
+            else:
+                errs[code] = err
+    print(f"✅ FinMind 明細：{len(got)} 檔成功，{len(errs)} 檔失敗", flush=True)
+    return got, errs
+
+
+def period_to_date(period):
+    """'115Q3' → '2026-09-30'"""
+    try:
+        y, q = period.split("Q")
+        return f"{int(y) + 1911}-{['03-31', '06-30', '09-30', '12-31'][int(q) - 1]}"
+    except Exception:
+        return ""
+
+
 FETCH_ERRORS = {}
 
 
 def discover_tpex_url(keyword):
     """網址猜錯時，讀櫃買中心 swagger.json 找出含 keyword 的正確 API 路徑"""
-    spec = fetch_json(f"{TPEX}/swagger.json")
+    spec = fetch_json(TPEX_SWAGGER)
     for path in spec.get("paths", {}):
         if keyword in path:
             return TPEX + path
@@ -200,7 +315,14 @@ def fetch_all():
 # =============================================================================
 # 篩選
 # =============================================================================
-def screen(bs, px, industry):
+FIN_ERRORS = {}
+
+
+def screen(bs, px, industry, pledge=None, fin_loader=None):
+    """pledge = {代號: 董監質押比}；fin_loader = 函式，給 {代號: 財報季日期} 回傳 ({代號: 明細}, {代號: 錯誤})。
+    兩者都是 None 時只做原本的 NCAV 篩選 (不排地雷)。"""
+    pledge = pledge or {}
+    FIN_ERRORS.clear()
     df = bs.merge(px, on="code", how="inner")
     excluded = []
 
@@ -231,14 +353,51 @@ def screen(bs, px, industry):
     df["p_ncav"] = df["close"] / df["ncav_ps"]
     df["discount_pct"] = (1 - df["p_ncav"]) * 100      # 股價比每股 NCAV 便宜幾 %
 
-    df["tier"] = pd.cut(df["p_ncav"], [0, BUY_MAX_P_NCAV, WATCH_MAX_P_NCAV, float("inf")],
-                        labels=["可撿", "觀察", "-"])
-    out = df[df["tier"] != "-"].sort_values("p_ncav").reset_index(drop=True)
-    out["ncav_ps"] = out["ncav_ps"].round(2)
-    out["p_ncav"] = out["p_ncav"].round(3)
-    out["discount_pct"] = out["discount_pct"].round(1)
-    out["lots"] = out["lots"].round(0)
-    return out[["tier", "code", "name", "market", "period", "close", "ncav_ps", "p_ncav", "discount_pct", "lots"]], excluded
+    # 只有進到觀察門檻的才需要看地雷 (打折後只會更貴，所以可撿一定在這群裡)
+    df = df[df["p_ncav"] <= WATCH_MAX_P_NCAV].copy()
+    df["pledge_pct"] = df["code"].map(pledge)
+    drop(df["pledge_pct"] >= PLEDGE_MAX_PCT, f"董監質押 ≥ {PLEDGE_MAX_PCT:g}%")
+
+    df = df.copy()
+    df["adj_ncav_ps"] = float("nan")
+    df["note"] = ""
+    if fin_loader is not None and len(df):
+        fin, errs = fin_loader({c: period_to_date(p) for c, p in zip(df["code"], df["period"])})
+        FIN_ERRORS.update(errs)
+        neg_mask = pd.Series(False, index=df.index)
+        for i, r in df.iterrows():
+            f = fin.get(r["code"])
+            if not f:
+                df.at[i, "note"] = "缺明細，未打折、未查現金流"
+                continue
+            ocf = list(f["ocf"].values())
+            n_neg = sum(v < 0 for v in ocf)
+            if len(ocf) >= 2 and n_neg > OCF_MAX_NEG_YEARS:
+                neg_mask[i] = True
+            elif len(ocf) < OCF_YEARS:
+                df.at[i, "note"] = f"現金流只有 {len(ocf)} 年資料"
+            adj_ca = r["current_assets"] * (1 - (1 - AR_KEEP) * f["ar_ratio"] - (1 - INV_KEEP) * f["inv_ratio"])
+            df.at[i, "adj_ncav_ps"] = (adj_ca - r["total_liab"]) / r["shares"]
+        drop(neg_mask, f"營業現金流近 {OCF_YEARS} 年有 {OCF_MAX_NEG_YEARS + 1} 年以上為負")
+        df = df.copy()
+
+    # 可撿：有明細時用打折後 NCAV 判斷；沒跑地雷檢查 (fin_loader=None) 時退回原本的 NCAV
+    if fin_loader is not None:
+        adj = df["adj_ncav_ps"].where(df["adj_ncav_ps"] > 0)
+        df["adj_p_ncav"] = df["close"] / adj
+        buy = df["adj_p_ncav"] <= BUY_MAX_P_NCAV
+    else:
+        df["adj_p_ncav"] = float("nan")
+        buy = df["p_ncav"] <= BUY_MAX_P_NCAV
+    df["tier"] = "觀察"
+    df.loc[buy, "tier"] = "可撿"
+
+    out = df.sort_values(["tier", "adj_p_ncav", "p_ncav"], ascending=[False, True, True],
+                         key=lambda s: s.map({"可撿": 1, "觀察": 0}) if s.name == "tier" else s).reset_index(drop=True)
+    for c, n in (("ncav_ps", 2), ("adj_ncav_ps", 2), ("p_ncav", 3), ("adj_p_ncav", 3), ("discount_pct", 1), ("lots", 0)):
+        out[c] = out[c].round(n)
+    return out[["tier", "code", "name", "market", "period", "close", "ncav_ps", "p_ncav",
+                "adj_ncav_ps", "adj_p_ncav", "discount_pct", "pledge_pct", "lots", "note"]], excluded
 
 
 def report(out, excluded, total):
@@ -246,7 +405,10 @@ def report(out, excluded, total):
     watch = out[out["tier"] == "觀察"]
     picks = buy.head(MAX_POSITIONS)
     print(f"\n📊 撿煙頭篩選 {datetime.date.today()}  (有財報+股價：{total} 家，排除 {len(excluded)} 家)")
-    print(f"   可撿 (P/NCAV ≤ {BUY_MAX_P_NCAV})：{len(buy)} 檔   觀察 (≤ {WATCH_MAX_P_NCAV})：{len(watch)} 檔")
+    print(f"   可撿 (打折後 P/NCAV ≤ {BUY_MAX_P_NCAV})：{len(buy)} 檔   觀察 (P/NCAV ≤ {WATCH_MAX_P_NCAV})：{len(watch)} 檔")
+    landmines = [e for e in excluded if e[2].startswith(("董監質押", "營業現金流"))]
+    for code, name, reason in landmines:
+        print(f"   💣 排除 {code} {name}：{reason}")
     if len(buy) > MAX_POSITIONS:
         print(f"   可撿超過上限 {MAX_POSITIONS} 檔，取最便宜的 {MAX_POSITIONS} 檔")
     if 0 < len(picks) < MIN_POSITIONS_WARN:
@@ -259,7 +421,7 @@ def report(out, excluded, total):
         print(watch.head(15).to_string(index=False))
     out.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
     print(f"\n💾 已輸出 {OUTPUT_CSV} (Excel 可直接開)")
-    print("⚠️ 下一步 (程式尚未做)：逐檔確認營業現金流、存貨、應收帳款、董監質押，再決定買不買")
+    print("⚠️ 程式尚未檢查：存貨跌價損失 (只寫在財報附註)，買前仍要自己看")
 
 
 def debug_fields(raw):
@@ -290,6 +452,8 @@ def selftest():
         "px_O": [{"SecuritiesCompanyCode": "5555", "CompanyName": "觀察丁", "Close": "9.00", "TradingShares": "5000"}],
         "info_L": [{"公司代號": "3333", "產業別": "14"}, {"公司代號": "1111", "產業別": "05"}],
         "info_O": [],
+        "pledge_L": [],
+        "pledge_O": [],
     }
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
     out, excluded = screen(bs, px, ind)
@@ -299,20 +463,67 @@ def selftest():
     got = {r.code: (r.tier, r.p_ncav) for r in out.itertuples()}
     assert got == {"1111": ("可撿", 0.5), "5555": ("觀察", 0.9)}, got
     assert {e[0] for e in excluded} == {"3333", "4444"}, excluded
-    print("✅ selftest 通過", got)
+    print("✅ selftest 1 (不排地雷) 通過", got)
+
+    # --- 地雷排除 ---
+    cheap = {"流動資產": "1000000", "負債總額": "200000", "股本": "1000000"}   # 每股 NCAV 8，股價 4 → P/NCAV 0.5
+    for code, name in (("6666", "庫存己"), ("7777", "質押庚"), ("8888", "燒錢辛")):
+        raw["bs_L"].append({"年度": "115", "季別": "3", "公司代號": code, "公司名稱": name, **cheap})
+        raw["px_L"].append({"Code": code, "Name": name, "ClosingPrice": "4.00", "TradeVolume": "1000"})
+    raw["pledge_L"] = [{"百分比": "40 以上", "公司名稱": "7777      質押庚  45.10\r\n"},
+                       {"百分比": "20 以下", "公司名稱": "1111      便宜甲  3.50\r\n6666      庫存己  0.00\r\n"}]
+    pos = {2023: 1, 2024: 1, 2025: 1}
+    fake = {
+        "1111": {"ar_ratio": 0.2, "inv_ratio": 0.2, "ocf": pos, "fin_date": ""},          # 打折後 0.615 → 仍可撿
+        "6666": {"ar_ratio": 0.0, "inv_ratio": 0.6, "ocf": pos, "fin_date": ""},          # 存貨多，打折後 0.8 → 降為觀察
+        "7777": {"ar_ratio": 0.0, "inv_ratio": 0.0, "ocf": pos, "fin_date": ""},          # 質押 45% → 排除
+        "8888": {"ar_ratio": 0.0, "inv_ratio": 0.0, "ocf": {2023: -1, 2024: 5, 2025: -2}, "fin_date": ""},  # 3 年 2 負 → 排除
+        # 5555 沒有明細 → 留在觀察、備註缺明細
+    }
+    asked = {}
+
+    def loader(cp):
+        asked.update(cp)
+        return {c: fake[c] for c in cp if c in fake}, {c: "測試缺資料" for c in cp if c not in fake}
+
+    bs, px, pledge = load_balance_sheets(raw), load_prices(raw), load_pledge(raw)
+    assert pledge == {"7777": 45.1, "1111": 3.5, "6666": 0.0}, pledge
+    out, excluded = screen(bs, px, ind, pledge, loader)
+    got = {r.code: (r.tier, r.adj_p_ncav) for r in out.itertuples()}
+    assert got["1111"] == ("可撿", 0.615), got
+    assert got["6666"] == ("觀察", 0.8), got
+    assert got["5555"][0] == "觀察" and pd.isna(got["5555"][1]), got
+    assert set(got) == {"1111", "6666", "5555"}, got
+    assert {e[0] for e in excluded} >= {"7777", "8888"}, excluded
+    assert "7777" not in asked, "質押排除的不該再去查 FinMind"
+    assert out.loc[out.code == "5555", "note"].iloc[0].startswith("缺明細")
+    assert len(finmind_warnings()) == 1
+    render_html(out, excluded, 10, finmind_warnings(), "selftest")
+    print("✅ selftest 2 (地雷排除) 通過", got)
 
 
 def run_screen():
     """給網頁用：回傳 (結果 DataFrame, 排除清單, 有效家數, 警告訊息 list)"""
     raw = fetch_all()
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
+    pledge = load_pledge(raw)
     warnings = [f"{k} 抓取失敗：{FETCH_ERRORS.get(k, '回傳 0 筆')}" for k, v in raw.items() if not v]
     if bs.empty or px.empty:
         raise RuntimeError("財報或股價抓不到資料 (請在本機跑 python net_net.py --debug-fields 檢查)")
     if not ind:
         warnings.append("產業別抓不到，營建股這次沒有被排除")
-    out, excluded = screen(bs, px, ind)
+    if not pledge:
+        warnings.append("董監質押比抓不到，這次沒有排除高質押")
+    out, excluded = screen(bs, px, ind, pledge, fetch_finmind_many)
+    warnings += finmind_warnings()
     return out, excluded, len(bs.merge(px, on="code")), warnings
+
+
+def finmind_warnings():
+    if not FIN_ERRORS:
+        return []
+    sample = "；".join(f"{c} {e}" for c, e in list(FIN_ERRORS.items())[:3])
+    return [f"FinMind 明細有 {len(FIN_ERRORS)} 檔抓不到 (這幾檔不會列入可撿，也沒查現金流)：{sample}"]
 
 
 def render_html(out, excluded, total, warnings, updated_at):
@@ -321,14 +532,18 @@ def render_html(out, excluded, total, warnings, updated_at):
     buy = out[out["tier"] == "可撿"].head(MAX_POSITIONS)
     watch = out[out["tier"] == "觀察"]
     cols = [("code", "代號"), ("name", "名稱"), ("market", "市場"), ("close", "股價"),
-            ("ncav_ps", "每股NCAV"), ("p_ncav", "P/NCAV"), ("discount_pct", "折價%"), ("lots", "當日量(張)"), ("period", "財報季")]
+            ("ncav_ps", "每股NCAV"), ("p_ncav", "P/NCAV"), ("adj_ncav_ps", "打折後NCAV"), ("adj_p_ncav", "打折後P/NCAV"),
+            ("discount_pct", "折價%"), ("pledge_pct", "董監質押%"), ("lots", "當日量(張)"), ("period", "財報季"), ("note", "備註")]
+
+    def cell(v):
+        return "-" if pd.isna(v) else _h.escape(str(v))
 
     def table(df):
         if df.empty:
             return "<p class='muted'>目前沒有符合條件的股票</p>"
         head = "".join(f"<th>{t}</th>" for _, t in cols)
         body = "".join(
-            "<tr>" + "".join(f"<td>{_h.escape(str(r[c]))}</td>" for c, _ in cols) + "</tr>"
+            "<tr>" + "".join(f"<td>{cell(r[c])}</td>" for c, _ in cols) + "</tr>"
             for _, r in df.iterrows())
         return f"<div class='wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
 
@@ -336,6 +551,11 @@ def render_html(out, excluded, total, warnings, updated_at):
     if 0 < len(buy) < MIN_POSITIONS_WARN:
         note = f"<p class='warn'>可撿只有 {len(buy)} 檔，分散不足：每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金。</p>"
     warn_html = "".join(f"<p class='warn'>⚠️ {_h.escape(w)}</p>" for w in warnings)
+    landmines = [e for e in excluded if e[2].startswith(("董監質押", "營業現金流"))]
+    landmine_html = ""
+    if landmines:
+        items = "".join(f"<li>{_h.escape(c)} {_h.escape(n)}：{_h.escape(why)}</li>" for c, n, why in landmines)
+        landmine_html = f"<h2>💣 踩到地雷被排除 {len(landmines)} 檔</h2><ul class='muted'>{items}</ul>"
     return f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>撿煙頭選股</title>
 <style>
@@ -348,11 +568,12 @@ th,td{{padding:8px 10px;border-bottom:1px solid #eee;text-align:right}}
 th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;position:sticky;top:0}}
 </style></head><body>
 <h1>🚬 撿煙頭選股</h1>
-<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、生技、面額非 10 元、資料缺漏、NCAV 為負）</p>
+<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、生技、面額非 10 元、資料缺漏、NCAV 為負、董監質押 ≥ {PLEDGE_MAX_PCT:g}%、營業現金流近 {OCF_YEARS} 年有 {OCF_MAX_NEG_YEARS + 1} 年以上為負）</p>
 {warn_html}
-<h2>可撿（P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
+<h2>可撿（打折後 P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
 <h2>觀察（P/NCAV ≤ {WATCH_MAX_P_NCAV}）{len(watch)} 檔</h2>{table(watch)}
-<p class="muted">P/NCAV = 股價 ÷ 每股（流動資產 − 負債總額）。名單只是初篩，買前仍要確認營業現金流、存貨、應收帳款、董監質押。非投資建議。</p>
+{landmine_html}
+<p class="muted">P/NCAV = 股價 ÷ 每股（流動資產 − 負債總額）。打折後 = 應收帳款與票據算 {AR_KEEP:.0%}、存貨算 {INV_KEEP:.0%}，用來判斷可撿。程式還沒檢查存貨跌價損失（只寫在財報附註），買前仍要自己看。非投資建議。</p>
 </body></html>"""
 
 
@@ -368,8 +589,13 @@ def main():
         sys.exit(1)
     if not ind:
         print("⚠️ 產業別抓不到，營建股這次不會被排除，請留意名單中的建設公司")
+    pledge = load_pledge(raw)
+    if not pledge:
+        print("⚠️ 董監質押比抓不到，這次沒有排除高質押")
     total = len(bs.merge(px, on="code"))
-    out, excluded = screen(bs, px, ind)
+    out, excluded = screen(bs, px, ind, pledge, fetch_finmind_many)
+    for w in finmind_warnings():
+        print(f"⚠️ {w}")
     report(out, excluded, total)
 
 
