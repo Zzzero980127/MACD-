@@ -322,7 +322,18 @@ class QuarterCache:
                    (period, kind, code, json.dumps(data, ensure_ascii=False), now))
 
     def drop_other_periods(self, period):
-        self._exec("DELETE FROM netnet_cache WHERE period <> %s", (period,))
+        self._exec("DELETE FROM netnet_cache WHERE period <> %s AND kind <> 'page'", (period,))
+
+    # 最後一次產生的網頁：Render 休眠或重新部署後記憶體會清空，先拿這份舊的顯示
+    def get_page(self):
+        rows = self._exec("SELECT data FROM netnet_cache WHERE period = '*' AND kind = 'page' AND code = '*'", fetch=True)
+        if not rows:
+            return None, None
+        d = json.loads(rows[0][0])
+        return d["html"], d["at"]
+
+    def put_page(self, html, at):
+        self._put("*", "page", "*", {"html": html, "at": at})
 
     def get_pledge(self, period):
         rows = self._exec("SELECT data, fetched_at FROM netnet_cache WHERE period = %s AND kind = 'pledge' AND code = '*'",
@@ -743,6 +754,50 @@ def run_screen():
             cache.conn.close()
     warnings += finmind_warnings()
     return out, excluded, len(bs.merge(px, on="code")), warnings
+
+
+def build_page(updated_at):
+    """重新篩選並產生網頁 (約 5 秒～1 分鐘，給 app.py 在背景執行緒呼叫)，順便存進資料庫"""
+    out, excluded, total, warnings = run_screen()
+    html = render_html(out, excluded, total, warnings, updated_at)
+    cache = open_cache()
+    if cache:
+        try:
+            cache.put_page(html, updated_at)
+        except Exception as e:
+            print(f"⚠️ 寫入網頁快取失敗：{e}", flush=True)
+        finally:
+            cache.conn.close()
+    return html
+
+
+def load_saved_page():
+    """回傳 (html, 'YYYY-MM-DD HH:MM')，沒有就 (None, None)"""
+    cache = open_cache()
+    if not cache:
+        return None, None
+    try:
+        return cache.get_page()
+    except Exception as e:
+        print(f"⚠️ 讀取網頁快取失敗：{e}", flush=True)
+        return None, None
+    finally:
+        cache.conn.close()
+
+
+def with_banner(html, banner_html, auto_reload_sec=0):
+    """在網頁最上面插一段提示；auto_reload_sec > 0 時幾秒後自動重新整理 (回到不帶 ?refresh 的網址)"""
+    meta = f'<meta http-equiv="refresh" content="{auto_reload_sec};url=/netnet">' if auto_reload_sec else ""
+    return html.replace("</head>", meta + "</head>", 1).replace("<body>", "<body>" + banner_html, 1)
+
+
+def waiting_page(msg, auto_reload_sec=10):
+    """還沒有任何舊資料可以顯示時的頁面"""
+    import html as _h
+    return with_banner(f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>撿煙頭選股</title></head>
+<body style="font-family:-apple-system,'PingFang TC','Microsoft JhengHei',sans-serif;padding:16px">
+<h1 style="font-size:20px">🚬 撿煙頭選股</h1><p>{_h.escape(msg)}</p></body></html>""", "", auto_reload_sec)
 
 
 def cache_note():
