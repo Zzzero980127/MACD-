@@ -271,6 +271,60 @@ def selftest():
     print("✅ selftest 通過", got)
 
 
+def run_screen():
+    """給網頁用：回傳 (結果 DataFrame, 排除清單, 有效家數, 警告訊息 list)"""
+    raw = fetch_all()
+    bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
+    warnings = [f"{k} 抓取失敗" for k, v in raw.items() if not v]
+    if bs.empty or px.empty:
+        raise RuntimeError("財報或股價抓不到資料 (請在本機跑 python net_net.py --debug-fields 檢查)")
+    if not ind:
+        warnings.append("產業別抓不到，營建股這次沒有被排除")
+    out, excluded = screen(bs, px, ind)
+    return out, excluded, len(bs.merge(px, on="code")), warnings
+
+
+def render_html(out, excluded, total, warnings, updated_at):
+    """把篩選結果做成手機也好看的單頁 HTML"""
+    import html as _h
+    buy = out[out["tier"] == "可撿"].head(MAX_POSITIONS)
+    watch = out[out["tier"] == "觀察"]
+    cols = [("code", "代號"), ("name", "名稱"), ("market", "市場"), ("close", "股價"),
+            ("ncav_ps", "每股NCAV"), ("p_ncav", "P/NCAV"), ("discount_pct", "折價%"), ("lots", "當日量(張)"), ("period", "財報季")]
+
+    def table(df):
+        if df.empty:
+            return "<p class='muted'>目前沒有符合條件的股票</p>"
+        head = "".join(f"<th>{t}</th>" for _, t in cols)
+        body = "".join(
+            "<tr>" + "".join(f"<td>{_h.escape(str(r[c]))}</td>" for c, _ in cols) + "</tr>"
+            for _, r in df.iterrows())
+        return f"<div class='wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
+
+    note = ""
+    if 0 < len(buy) < MIN_POSITIONS_WARN:
+        note = f"<p class='warn'>可撿只有 {len(buy)} 檔，分散不足：每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金。</p>"
+    warn_html = "".join(f"<p class='warn'>⚠️ {_h.escape(w)}</p>" for w in warnings)
+    return f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>撿煙頭選股</title>
+<style>
+body{{font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;margin:0;padding:16px;background:#f6f6f4;color:#222}}
+h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:16px;margin:24px 0 8px}}
+.muted{{color:#777;font-size:13px}} .warn{{background:#fff4d6;padding:8px 10px;border-radius:6px;font-size:13px}}
+.wrap{{overflow-x:auto;background:#fff;border-radius:8px;box-shadow:0 1px 3px #0001}}
+table{{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}}
+th,td{{padding:8px 10px;border-bottom:1px solid #eee;text-align:right}}
+th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;position:sticky;top:0}}
+</style></head><body>
+<h1>🚬 撿煙頭選股</h1>
+<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、資料缺漏、NCAV 為負）</p>
+{warn_html}
+<h2>可撿（P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
+<h2>觀察（P/NCAV ≤ {WATCH_MAX_P_NCAV}）{len(watch)} 檔</h2>{table(watch)}
+<p class="muted">P/NCAV = 股價 ÷ 每股（流動資產 − 負債總額）。名單只是初篩，買前仍要確認營業現金流、存貨、應收帳款、董監質押。非投資建議。</p>
+</body></html>"""
+
+
 def main():
     if "--selftest" in sys.argv:
         return selftest()
