@@ -320,6 +320,28 @@ def callback():
         abort(400)
     return 'OK', 200
 
+# 🚬 撿煙頭網頁：財報一季才更新一次，結果快取 12 小時，避免每次打開都重抓
+_NETNET_CACHE = {"html": None, "at": None}
+_NETNET_LOCK = threading.Lock()
+NETNET_CACHE_HOURS = 12
+
+@app.route("/netnet", methods=['GET'])
+def netnet_page():
+    import net_net
+    tw_now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+    with _NETNET_LOCK:
+        fresh = _NETNET_CACHE["at"] and (tw_now - _NETNET_CACHE["at"]).total_seconds() < NETNET_CACHE_HOURS * 3600
+        if not fresh or request.args.get("refresh") == "1":
+            try:
+                out, excluded, total, warnings = net_net.run_screen()
+                _NETNET_CACHE["html"] = net_net.render_html(out, excluded, total, warnings, tw_now.strftime("%Y-%m-%d %H:%M"))
+                _NETNET_CACHE["at"] = tw_now
+            except Exception as e:
+                print(f"❌ [NetNet] 篩選失敗: {e}", flush=True)
+                if not _NETNET_CACHE["html"]:
+                    return f"⚠️ 撿煙頭篩選失敗：{e}", 500
+    return _NETNET_CACHE["html"], 200, {"Content-Type": "text/html; charset=utf-8"}
+
 def background_job():
     """在背景執行選股任務與模擬倉運算的封裝函式"""
     # 1. 執行每日 AI 選股與 LINE 推播
@@ -364,6 +386,10 @@ def handle_message(event):
         report = get_report_by_date(date_key)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"📜 歷史選股查詢結果 ({date_key}):\n\n" + report))
         
+    elif user_msg in ["煙頭", "撿煙頭", "netnet"]:
+        url = request.host_url.replace("http://", "https://") + "netnet"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"🚬 撿煙頭選股名單：\n{url}"))
+
     elif re.match(r'^\d{4}$', user_msg) or (len(user_msg) >= 2 and not user_msg.isdigit()):
         reply_msg = query_single_stock(user_msg)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
@@ -374,7 +400,8 @@ def handle_message(event):
             "1. 輸入「選股」：查看今日 Top 200 加分精選強勢股\n"
             "2. 輸入「戰報」或「模擬倉」：查看持倉明細與回測勝率\n"
             "3. 輸入「代號或中文名」(如 2606 或 裕民)：即時解析單檔動態\n"
-            "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄"
+            "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄\n"
+            "5. 輸入「煙頭」：開啟撿煙頭選股網頁"
         )
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=hint))
 
