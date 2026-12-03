@@ -18,7 +18,9 @@
 
 已知限制：
     - 只有一季 (約 3 個月) 的結果，運氣成分很大，不能拿來證明策略好壞
-    - 少數晚交財報的公司，資料是事後抓的，可能比實際能用的時間晚
+    - 少數晚交財報的公司，資料是事後抓的，可能比實際能用的時間晚；觀測站看不出誰逾期，
+      所以網頁的「逾期未交就排除」規則在回測裡無法套用 (結果可能略為樂觀)
+    - 只用一般業的表 (跟網頁一致)，異業格式的控股公司 (新纖、中纖、和泰車、三商等) 不納入
 
 用法：
     python backtest_netnet.py              # 預設 115Q2
@@ -152,9 +154,10 @@ def mops_balance_sheets(roc_year, season, typek):
     p = _Tables()
     p.feed(res.text)
     rows = []
-    for t in p.tables:
-        if not t or "流動資產" not in t[0] or "公司代號" not in t[0]:   # 一般業的表才有「流動資產」欄
-            continue
+    # 「流動資產」欄的表有三張：一般業 (1000 多家)、證券業、異業 (控股公司旗下有金融業務)。
+    # 網頁用的證交所 API 只有一般業，所以這裡也只取最大的那張，回測和網頁的公司範圍才會一致
+    cands = [t for t in p.tables if t and "流動資產" in t[0] and "公司代號" in t[0]]
+    for t in sorted(cands, key=len)[-1:]:
         head = t[0]
         for r in t[1:]:
             if len(r) == len(head) and r[0] != "公司代號":
@@ -225,8 +228,8 @@ def run(roc_year=115, season=2):
     ocf_before = buy_day.year if buy_day >= datetime.date(buy_day.year, 3, 31) else buy_day.year - 1
 
     bs, px, ind = nn.load_balance_sheets(raw), nn.load_prices(raw), nn.load_industry(raw)
-    out, excluded = nn.screen(bs, px, ind, pledge, lambda cp: nn.fetch_finmind_many(cp, ocf_before))
-    for w in nn.finmind_warnings():
+    out, excluded = nn.screen(bs, px, ind, pledge, lambda cp: nn.fetch_finmind_many(cp, ocf_before), today=buy_day)
+    for w in nn.SCREEN_WARNINGS + nn.finmind_warnings():
         print("⚠️", w)
 
     def trade_return(code, buy_price):
@@ -248,7 +251,7 @@ def run(roc_year=115, season=2):
     bench, _, bdiv, _ = trade_return(BENCHMARK, bench_buy)
 
     show = ["code", "name", "market", "close", "sell", "p_ncav", "adj_p_ncav", "pledge_pct", "div", "ret_pct", "note"]
-    landmines = [e for e in excluded if e[2].startswith(("董監質押", "營業現金流"))]
+    landmines = [e for e in excluded if e[2].startswith(nn.LANDMINE_PREFIXES)]
     print(f"\n📊 回測結果 {period}  ({buy_day} → {sell_day})")
     for tier in ("可撿", "觀察"):
         t = res[res["tier"] == tier] if len(res) else res

@@ -68,6 +68,13 @@ OCF_MAX_NEG_YEARS = 1        # 其中負的年數超過這個就排除 (3 年有
 #   應收帳款 (含應收票據) 收不回來的風險 → 算 75%；存貨變賣常要賤價 → 算 50%
 AR_KEEP = 0.75
 INV_KEEP = 0.50
+# --- 財報新舊 (2026-12 新增，使用者確認過) ---
+# 各季財報法定公布期限 (月, 日)；Q4 年報在隔年
+REPORT_DEADLINES = {1: (5, 15), 2: (8, 14), 3: (11, 14), 4: (3, 31)}
+# 過了期限 (+ 寬限天數) 還沒交新財報 → 直接排除：逾期通常代表公司出問題 (會計師有疑慮、財務不佳)
+# 寬限 3 天：證交所 API 在期限後一兩天才更新完，避免最後一天才交的公司被誤殺
+OVERDUE_GRACE_DAYS = 3
+# 公布期間 (已有公司交新一季、但還沒過期限)：財報比最新一季舊的公司只能放觀察，不列可撿 (新舊財報不能直接比)
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 FINMIND_WORKERS = 4          # 同時查幾檔；只查進入觀察門檻的股票 (約 30 多檔 × 2 次)，和 MACD 共用每小時額度
 # 質押比與 FinMind 明細一季只抓一次，存在 Postgres 的 netnet_cache 表 (撿煙頭專用，不碰 MACD 的表)
@@ -218,6 +225,9 @@ def _finmind(dataset, code, start_date):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     res = requests.get(FINMIND_URL, params={"dataset": dataset, "data_id": code, "start_date": start_date},
                        headers=headers, timeout=30)
+    if res.status_code == 402:
+        raise RuntimeError("FinMind 每小時額度用完 (402)" + ("" if token else "，本機沒設 FINMIND_API_TOKEN 用的是較少的匿名額度")
+                           + "，約一小時後再試")
     res.raise_for_status()
     j = res.json()
     if j.get("status") != 200:
@@ -289,6 +299,30 @@ def fetch_finmind_many(codes_periods, ocf_before_year=None):
                 errs[code] = err
     print(f"✅ FinMind 明細：{len(got)} 檔成功，{len(errs)} 檔失敗", flush=True)
     return got, errs
+
+
+def period_key(p):
+    """'115Q3' → (115, 3)；格式不對回傳 (0, 0)"""
+    try:
+        y, q = (int(x) for x in str(p).split("Q"))
+        return (y, q) if 1 <= q <= 4 else (0, 0)
+    except ValueError:
+        return (0, 0)
+
+
+def report_deadline(roc_year, season):
+    m, d = REPORT_DEADLINES[season]
+    return datetime.date(roc_year + 1911 + (1 if season == 4 else 0), m, d)
+
+
+def required_period(today=None):
+    """到 today 為止「一定要交了」的最新一季 (期限 + 寬限天數已過)，例如 2026-12-03 → (115, 3)"""
+    today = today or datetime.date.today()
+    y = today.year - 1911
+    for ry, q in ((y, 4), (y, 3), (y, 2), (y, 1), (y - 1, 4), (y - 1, 3), (y - 1, 2), (y - 1, 1)):
+        if report_deadline(ry, q) + datetime.timedelta(days=OVERDUE_GRACE_DAYS) < today:
+            return (ry, q)
+    return (y - 2, 4)
 
 
 def current_period(bs):
@@ -500,13 +534,16 @@ def fetch_all(keys=None, clear_errors=True):
 # 篩選
 # =============================================================================
 FIN_ERRORS = {}
+SCREEN_WARNINGS = []   # 篩選過程中要顯示在網頁上的提醒
+LANDMINE_PREFIXES = ("董監質押", "營業現金流", "逾期未交")   # 排除原因以這些開頭的，在網頁列為「踩到地雷」
 
 
-def screen(bs, px, industry, pledge=None, fin_loader=None):
+def screen(bs, px, industry, pledge=None, fin_loader=None, today=None):
     """pledge = {代號: 董監質押比}；fin_loader = 函式，給 {代號: 財報季日期} 回傳 ({代號: 明細}, {代號: 錯誤})。
-    兩者都是 None 時只做原本的 NCAV 篩選 (不排地雷)。"""
+    兩者都是 None 時只做原本的 NCAV 篩選 (不排地雷)。today = 判斷財報是否逾期用 (回測傳買進日)"""
     pledge = pledge or {}
     FIN_ERRORS.clear()
+    SCREEN_WARNINGS.clear()
     df = bs.merge(px, on="code", how="inner")
     excluded = []
 
@@ -517,6 +554,19 @@ def screen(bs, px, industry, pledge=None, fin_loader=None):
         df = df[~mask]
 
     drop(df[["current_assets", "total_liab", "capital"]].isna().any(axis=1) | (df["capital"] <= 0), "財報欄位缺漏")
+
+    # 財報新舊：過期限還沒交新財報 → 排除；公布期間財報較舊 → 下面只放觀察
+    keys = df["period"].map(period_key)
+    need = required_period(today)
+    latest = max(keys) if len(keys) else (0, 0)
+    if latest < need:
+        # 全市場都還沒到該交的那季：是證交所 API 還沒更新，不是公司逾期 → 不排除，提醒
+        SCREEN_WARNINGS.append(f"財報資料還沒更新到 {need[0]}Q{need[1]}（已過公布期限），這次沒有排除逾期未交的公司")
+    else:
+        drop(keys.map(lambda k: k < need), f"逾期未交 {need[0]}Q{need[1]} 財報")
+        keys = df["period"].map(period_key)
+    older = keys.map(lambda k: k < latest)    # 新一季公布期間，還沒交 (也還沒逾期) 的公司
+
     if EXCLUDE_KY:
         drop(df["name"].str.contains("KY", case=False, na=False), "KY 股")
     if EXCLUDE_NON_10_PAR:
@@ -575,6 +625,11 @@ def screen(bs, px, industry, pledge=None, fin_loader=None):
     else:
         df["adj_p_ncav"] = float("nan")
         buy = df["p_ncav"] <= BUY_MAX_P_NCAV
+    is_older = older.reindex(df.index, fill_value=False)
+    buy = buy & ~is_older
+    for i in df.index[is_older]:
+        tag = f"財報較舊 ({df.at[i, 'period']})，新一季公布期間只放觀察"
+        df.at[i, "note"] = "；".join(x for x in (tag, df.at[i, "note"]) if x)
     df["tier"] = "觀察"
     df.loc[buy, "tier"] = "可撿"
 
@@ -592,7 +647,7 @@ def report(out, excluded, total):
     picks = buy.head(MAX_POSITIONS)
     print(f"\n📊 撿煙頭篩選 {datetime.date.today()}  (有財報+股價：{total} 家，排除 {len(excluded)} 家)")
     print(f"   可撿 (打折後 P/NCAV ≤ {BUY_MAX_P_NCAV})：{len(buy)} 檔   觀察 (P/NCAV ≤ {WATCH_MAX_P_NCAV})：{len(watch)} 檔")
-    landmines = [e for e in excluded if e[2].startswith(("董監質押", "營業現金流"))]
+    landmines = [e for e in excluded if e[2].startswith(LANDMINE_PREFIXES)]
     for code, name, reason in landmines:
         print(f"   💣 排除 {code} {name}：{reason}")
     if len(buy) > MAX_POSITIONS:
@@ -616,6 +671,9 @@ def debug_fields(raw):
         if rows:
             for k, v in rows[0].items():
                 print(f"   {k!r}: {v!r}")
+
+
+TEST_TODAY = datetime.date(2026, 12, 3)   # 測試資料是 115Q3，固定「今天」避免以後跨季時測試自己失效
 
 
 def selftest():
@@ -642,7 +700,7 @@ def selftest():
         "pledge_O": [],
     }
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
-    out, excluded = screen(bs, px, ind)
+    out, excluded = screen(bs, px, ind, today=TEST_TODAY)
     # 甲：NCAV/股 = 800000/(1000000/10) = 8，股價 4 → P/NCAV 0.5 → 可撿
     # 丁：NCAV/股 = 500000/(500000/10) = 10，股價 9 → 0.9 → 觀察
     # 乙：NCAV/股 = 1，股價 30 → 不入選；丙營建、KY 被排除
@@ -682,7 +740,7 @@ def selftest():
 
     bs, px, pledge = load_balance_sheets(raw), load_prices(raw), load_pledge(raw)
     assert pledge == {"7777": 45.1, "1111": 3.5, "6666": 0.0}, pledge
-    out, excluded = screen(bs, px, ind, pledge, loader)
+    out, excluded = screen(bs, px, ind, pledge, loader, today=TEST_TODAY)
     got = {r.code: (r.tier, r.adj_p_ncav) for r in out.itertuples()}
     assert got["1111"] == ("可撿", 0.615), got
     assert got["6666"] == ("觀察", 0.8), got
@@ -695,6 +753,38 @@ def selftest():
     render_html(out, excluded, 10, finmind_warnings(), "selftest")
     print("✅ selftest 2 (地雷排除) 通過", got)
     selftest_cache()
+    selftest_periods()
+
+
+def selftest_periods():
+    """財報新舊：公布期間較舊的只放觀察、逾期未交的排除、API 還沒更新時不誤殺"""
+    D = datetime.date
+    assert required_period(D(2026, 12, 3)) == (115, 3)
+    assert required_period(D(2026, 11, 17)) == (115, 2)      # 11/14 期限 + 寬限 3 天，當天還不算逾期
+    assert required_period(D(2026, 11, 18)) == (115, 3)
+    assert required_period(D(2026, 4, 5)) == (114, 4)        # 年報 3/31
+    assert required_period(D(2027, 1, 10)) == (115, 3)
+
+    def run(periods, today):
+        cheap = {"流動資產": "1000000", "負債總額": "200000", "股本": "1000000"}   # P/NCAV 0.5
+        raw = {"bs_L": [{"年度": p.split("Q")[0], "季別": p.split("Q")[1], "公司代號": c, "公司名稱": c, **cheap}
+                        for c, p in periods.items()],
+               "px_L": [{"Code": c, "ClosingPrice": "4.00", "TradeVolume": "1000"} for c in periods]}
+        out, ex = screen(load_balance_sheets(raw), load_prices(raw), {}, today=today)
+        return {r.code: (r.tier, r.note) for r in out.itertuples()}, {e[0]: e[2] for e in ex}
+
+    # 公布期間 (11/1)：Q3 已交 → 可撿；還是 Q2 → 觀察；Q1 (Q2 都沒交) → 逾期排除
+    got, ex = run({"N1": "115Q3", "N2": "115Q2", "N3": "115Q1"}, D(2026, 11, 1))
+    assert got["N1"][0] == "可撿" and got["N2"][0] == "觀察" and "財報較舊" in got["N2"][1], got
+    assert ex == {"N3": "逾期未交 115Q2 財報"}, ex
+    # 過期限 + 寬限 (11/20)：還是 Q2 → 排除
+    got, ex = run({"N1": "115Q3", "N2": "115Q2"}, D(2026, 11, 20))
+    assert set(got) == {"N1"} and ex == {"N2": "逾期未交 115Q3 財報"}, (got, ex)
+    # 證交所 API 還沒更新 (全市場都還是 Q2)：不排除，只提醒
+    got, ex = run({"N1": "115Q2", "N2": "115Q2"}, D(2026, 11, 20))
+    assert {c: t for c, (t, _) in got.items()} == {"N1": "可撿", "N2": "可撿"} and not ex, (got, ex)
+    assert SCREEN_WARNINGS and "還沒更新" in SCREEN_WARNINGS[0], SCREEN_WARNINGS
+    print("✅ selftest 4 (財報新舊、逾期未交) 通過")
 
 
 def selftest_cache():
@@ -775,7 +865,7 @@ def run_screen():
     finally:
         if cache:
             cache.conn.close()
-    warnings += finmind_warnings()
+    warnings += SCREEN_WARNINGS + finmind_warnings()
     return out, excluded, len(bs.merge(px, on="code")), warnings
 
 
@@ -865,7 +955,7 @@ def render_html(out, excluded, total, warnings, updated_at):
     if 0 < len(buy) < MIN_POSITIONS_WARN:
         note = f"<p class='warn'>可撿只有 {len(buy)} 檔，分散不足：每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金。</p>"
     warn_html = "".join(f"<p class='warn'>⚠️ {_h.escape(w)}</p>" for w in warnings)
-    landmines = [e for e in excluded if e[2].startswith(("董監質押", "營業現金流"))]
+    landmines = [e for e in excluded if e[2].startswith(LANDMINE_PREFIXES)]
     landmine_html = ""
     if landmines:
         items = "".join(f"<li>{_h.escape(c)} {_h.escape(n)}：{_h.escape(why)}</li>" for c, n, why in landmines)
@@ -913,7 +1003,7 @@ def main():
     if cache:
         cache.conn.close()
     print(f"ℹ️ {cache_note()}" + ("" if cache else " (沒有連資料庫，沒存)"))
-    for w in finmind_warnings():
+    for w in SCREEN_WARNINGS + finmind_warnings():
         print(f"⚠️ {w}")
     report(out, excluded, total)
 
