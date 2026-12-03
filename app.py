@@ -320,27 +320,85 @@ def callback():
         abort(400)
     return 'OK', 200
 
-# 🚬 撿煙頭網頁：財報一季才更新一次，結果快取 12 小時，避免每次打開都重抓
-_NETNET_CACHE = {"html": None, "at": None}
+# 🚬 撿煙頭網頁：結果快取 12 小時；過期或 ?refresh=1 時在背景重抓，網頁先顯示舊資料加「更新中」，不會卡住
+#    最後一份網頁也存在資料庫 (netnet_cache)，Render 休眠或重新部署後記憶體清空，仍有舊資料可先顯示
+_NETNET_CACHE = {"html": None, "at": None, "running": False, "error": None, "failed_at": None, "db_checked": False}
 _NETNET_LOCK = threading.Lock()
 NETNET_CACHE_HOURS = 12
+NETNET_RELOAD_SEC = 15   # 更新中時，網頁幾秒後自動重新整理
+NETNET_RETRY_MIN = 10    # 更新失敗後幾分鐘內不自動重試 (避免資料源掛掉時一直重抓)；?refresh=1 可立刻重試
+
+def _tw_now():
+    return datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+
+def _netnet_refresh():
+    import net_net
+    now = _tw_now()
+    try:
+        html = net_net.build_page(now.strftime("%Y-%m-%d %H:%M"))
+        with _NETNET_LOCK:
+            _NETNET_CACHE.update(html=html, at=now, error=None, failed_at=None)
+        print("✅ [NetNet] 背景更新完成", flush=True)
+    except Exception as e:
+        print(f"❌ [NetNet] 篩選失敗: {e}", flush=True)
+        with _NETNET_LOCK:
+            _NETNET_CACHE.update(error=str(e)[:150], failed_at=_tw_now())
+    finally:
+        with _NETNET_LOCK:
+            _NETNET_CACHE["running"] = False
+
+def _netnet_start_refresh():
+    """已經在更新就不重複開"""
+    with _NETNET_LOCK:
+        if _NETNET_CACHE["running"]:
+            return
+        _NETNET_CACHE["running"] = True
+    threading.Thread(target=_netnet_refresh, daemon=True).start()
 
 @app.route("/netnet", methods=['GET'])
 def netnet_page():
     import net_net
-    tw_now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+    import html as _h
+    tw_now = _tw_now()
+
+    # 主機剛醒來：記憶體是空的，先從資料庫拿上一份
     with _NETNET_LOCK:
-        fresh = _NETNET_CACHE["at"] and (tw_now - _NETNET_CACHE["at"]).total_seconds() < NETNET_CACHE_HOURS * 3600
-        if not fresh or request.args.get("refresh") == "1":
-            try:
-                out, excluded, total, warnings = net_net.run_screen()
-                _NETNET_CACHE["html"] = net_net.render_html(out, excluded, total, warnings, tw_now.strftime("%Y-%m-%d %H:%M"))
-                _NETNET_CACHE["at"] = tw_now
-            except Exception as e:
-                print(f"❌ [NetNet] 篩選失敗: {e}", flush=True)
+        need_db = not _NETNET_CACHE["html"] and not _NETNET_CACHE["db_checked"]
+        _NETNET_CACHE["db_checked"] = True
+    if need_db:
+        html, at = net_net.load_saved_page()
+        if html:
+            with _NETNET_LOCK:
                 if not _NETNET_CACHE["html"]:
-                    return f"⚠️ 撿煙頭篩選失敗：{e}", 500
-    return _NETNET_CACHE["html"], 200, {"Content-Type": "text/html; charset=utf-8"}
+                    _NETNET_CACHE.update(html=html, at=datetime.datetime.strptime(at, "%Y-%m-%d %H:%M"))
+
+    with _NETNET_LOCK:
+        at, failed_at = _NETNET_CACHE["at"], _NETNET_CACHE["failed_at"]
+    fresh = at and (tw_now - at).total_seconds() < NETNET_CACHE_HOURS * 3600
+    recently_failed = failed_at and (tw_now - failed_at).total_seconds() < NETNET_RETRY_MIN * 60
+    if request.args.get("refresh") == "1" or (not fresh and not recently_failed):
+        _netnet_start_refresh()
+
+    with _NETNET_LOCK:
+        html, at, running, error = (_NETNET_CACHE[k] for k in ("html", "at", "running", "error"))
+    headers = {"Content-Type": "text/html; charset=utf-8"}
+
+    if not html:   # 完全沒有舊資料 (第一次使用)
+        if running:
+            return net_net.waiting_page("第一次產生名單中，約需 5 秒～1 分鐘，頁面會自動重新整理…", NETNET_RELOAD_SEC), 200, headers
+        return net_net.waiting_page(f"⚠️ 撿煙頭篩選失敗：{error}（{NETNET_RETRY_MIN} 分鐘後打開會自動再試，"
+                                    f"或在網址後加 ?refresh=1 立刻重試）", 0), 500, headers
+
+    shown = at.strftime("%Y-%m-%d %H:%M")
+    style = "background:#e8f1ff;padding:8px 10px;border-radius:6px;font-size:13px;margin-bottom:8px"
+    if running:
+        banner = f"<p style='{style}'>🔄 更新中…目前顯示的是 {shown} 的資料，完成後頁面會自動重新整理</p>"
+        return net_net.with_banner(html, banner, NETNET_RELOAD_SEC), 200, headers
+    if error:
+        banner = (f"<p style='{style};background:#fff4d6'>⚠️ 上次更新失敗：{_h.escape(error)}。"
+                  f"目前顯示的是 {shown} 的資料（{NETNET_RETRY_MIN} 分鐘後會自動再試，或加 ?refresh=1 立刻重試）</p>")
+        return net_net.with_banner(html, banner), 200, headers
+    return html, 200, headers
 
 def background_job():
     """在背景執行選股任務與模擬倉運算的封裝函式"""
