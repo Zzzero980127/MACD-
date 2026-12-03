@@ -46,6 +46,12 @@ BUY_MAX_P_NCAV = 0.67        # 可撿門檻：股價 ≤ 每股 NCAV × 0.67
 WATCH_MAX_P_NCAV = 1.00      # 觀察門檻
 MAX_POSITIONS = 30           # 最多持有幾檔 (上限，不是目標；符合條件的少就少買，不硬湊)
 MIN_POSITIONS_WARN = 5       # 可撿少於這個數字時提醒：分散不足，寧可留現金
+# 資金：每檔固定 1/MAX_POSITIONS (2026-12 使用者確認)，不管可撿幾檔；一檔出事最多虧 1/30
+
+# --- 賣出規則 (2026-12 使用者確認；等待辦第 3 項模擬倉有持股紀錄後才會實際執行，目前只顯示在網頁) ---
+SELL_P_NCAV = 1.00           # 到價：股價 ≥ 每股 NCAV (原本的，未打折) 就賣，每天檢查
+HOLD_MAX_YEARS = 2           # 時間停損：持有滿 2 年還沒到價就賣 (葛拉漢原始設定)
+NCAV_DROP_STOP_PCT = 20      # 基本面停損：每股 NCAV 比買進時縮水超過 20% 就賣 (另外：全額交割、財報逾期、踩地雷也賣)
 PAR_VALUE = 10.0             # 台股面額
 
 EXCLUDE_KY = True            # 排除 KY 股 (海外註冊，資產難查證、面額常不是 10 元)
@@ -346,6 +352,7 @@ class QuarterCache:
 
     def __init__(self, conn, placeholder="%s"):
         self.conn, self.ph = conn, placeholder
+        self.dry = False     # True = 不 commit，最後 rollback (試跑用，資料庫完全不變)
         self._exec("""CREATE TABLE IF NOT EXISTS netnet_cache (
                           period TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
                           data TEXT NOT NULL, fetched_at TEXT NOT NULL,
@@ -356,7 +363,8 @@ class QuarterCache:
         cur.execute(sql.replace("%s", self.ph), args)
         rows = cur.fetchall() if fetch else None
         cur.close()
-        self.conn.commit()
+        if not self.dry:
+            self.conn.commit()
         return rows
 
     def _put(self, period, kind, code, data):
@@ -655,7 +663,7 @@ def report(out, excluded, total):
     if 0 < len(picks) < MIN_POSITIONS_WARN:
         print(f"   ⚠️ 可撿只有 {len(picks)} 檔，分散不足；建議每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金")
     if len(picks):
-        print(f"\n🚬 建議名單 (等權重，每檔 1/{max(len(picks), MIN_POSITIONS_WARN)} 以內)：")
+        print(f"\n🚬 建議名單 (每檔固定 1/{MAX_POSITIONS} 資金，其餘留現金)：")
         print(picks.to_string(index=False))
     if len(watch):
         print("\n👀 觀察名單 (前 15)：")
@@ -951,9 +959,11 @@ def render_html(out, excluded, total, warnings, updated_at):
             for _, r in df.iterrows())
         return f"<div class='wrap'><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
 
-    note = ""
+    note = (f"<p class='muted'>每檔固定 1/{MAX_POSITIONS} 資金，其餘留現金。賣出：股價 ≥ 每股 NCAV（P/NCAV ≥ 1）、"
+            f"持有滿 {HOLD_MAX_YEARS} 年、或基本面停損（全額交割、財報逾期、每股 NCAV 比買進時縮水超過 "
+            f"{NCAV_DROP_STOP_PCT:g}%、踩到地雷），任一成立就賣。</p>") if len(buy) else ""
     if 0 < len(buy) < MIN_POSITIONS_WARN:
-        note = f"<p class='warn'>可撿只有 {len(buy)} 檔，分散不足：每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金。</p>"
+        note = f"<p class='warn'>可撿只有 {len(buy)} 檔，分散不足：每檔仍只放 1/{MAX_POSITIONS} 資金，其餘留現金。</p>" + note
     warn_html = "".join(f"<p class='warn'>⚠️ {_h.escape(w)}</p>" for w in warnings)
     landmines = [e for e in excluded if e[2].startswith(LANDMINE_PREFIXES)]
     landmine_html = ""
