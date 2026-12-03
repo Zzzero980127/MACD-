@@ -44,6 +44,7 @@ EXCLUDE_KY = True            # 排除 KY 股 (海外註冊，資產難查證、�
 EXCLUDE_INDUSTRY_CODES = {   # 依證交所產業代碼排除
     "14": "建材營造",         # 存貨是土地與房屋，會被算進流動資產，容易出現假便宜
     "17": "金融保險",         # 保險起見 (金融業本來就不在一般業的表裡)
+    "22": "生技醫療",         # 帳上多是募資來的現金，研發失敗股價直接崩，現金也會被燒光
 }
 # 名稱後面帶「*」= 面額不是 10 元 (例如長華*)，用股本 ÷ 10 算股數會錯好幾倍，先排除
 EXCLUDE_NON_10_PAR = True
@@ -347,7 +348,7 @@ th,td{{padding:8px 10px;border-bottom:1px solid #eee;text-align:right}}
 th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;position:sticky;top:0}}
 </style></head><body>
 <h1>🚬 撿煙頭選股</h1>
-<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、面額非 10 元、資料缺漏、NCAV 為負）</p>
+<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、生技、面額非 10 元、資料缺漏、NCAV 為負）</p>
 {warn_html}
 <h2>可撿（P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
 <h2>觀察（P/NCAV ≤ {WATCH_MAX_P_NCAV}）{len(watch)} 檔</h2>{table(watch)}
