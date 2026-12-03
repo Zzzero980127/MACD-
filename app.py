@@ -426,6 +426,29 @@ def trigger_job():
     thread.start()
     return "✅ 任務已在後台啟動！", 200
 
+# 🚬 撿煙頭每日持股檢查：cron-job.org 每個交易日收盤後打這裡 (建議台灣時間 17:00 以後)，結果用 LINE 推播
+#    跟 MACD 的 /run-job 分開，互不影響。?dry=1 只回傳文字不推播 (手動測試用)；?force=1 同一天重跑
+def _netnet_daily(force):
+    try:
+        import netnet_portfolio
+        msg = netnet_portfolio.run_daily(push_fn=lambda t: line_bot_api.broadcast(TextSendMessage(text=t)), force=force)
+        print(f"✅ [NetNet Daily] {msg[:80]}", flush=True)
+    except Exception as e:
+        print(f"❌ [NetNet Daily] 失敗: {e}", flush=True)
+        try:
+            line_bot_api.broadcast(TextSendMessage(text=f"🚬 撿煙頭每日檢查失敗：{str(e)[:200]}"))
+        except Exception:
+            pass
+
+@app.route("/netnet-check", methods=['GET', 'POST'])
+def netnet_check():
+    force = request.args.get("force") == "1"
+    if request.args.get("dry") == "1":
+        import netnet_portfolio
+        return netnet_portfolio.run_daily(dry=True), 200, {"Content-Type": "text/plain; charset=utf-8"}
+    threading.Thread(target=_netnet_daily, args=(force,), daemon=True).start()
+    return "✅ 撿煙頭每日檢查已在後台啟動", 200
+
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     user_msg = event.message.text.strip()
@@ -448,6 +471,15 @@ def handle_message(event):
         url = request.host_url.replace("http://", "https://") + "netnet"
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"🚬 撿煙頭選股名單：\n{url}"))
 
+    elif user_msg.startswith(("煙頭買", "煙頭賣", "煙頭持股")):
+        # 撿煙頭實際持股登記 (要放在單檔查詢前面，不然「煙頭買 4432 15.8」會被當成查股票)
+        try:
+            import netnet_portfolio
+            reply_msg = netnet_portfolio.handle_line_command(user_msg, STOCK_MAP)
+        except Exception as e:
+            reply_msg = f"🚬 撿煙頭持股指令失敗：{str(e)[:200]}"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
     elif re.match(r'^\d{4}$', user_msg) or (len(user_msg) >= 2 and not user_msg.isdigit()):
         reply_msg = query_single_stock(user_msg)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
@@ -459,7 +491,9 @@ def handle_message(event):
             "2. 輸入「戰報」或「模擬倉」：查看持倉明細與回測勝率\n"
             "3. 輸入「代號或中文名」(如 2606 或 裕民)：即時解析單檔動態\n"
             "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄\n"
-            "5. 輸入「煙頭」：開啟撿煙頭選股網頁"
+            "5. 輸入「煙頭」：開啟撿煙頭選股網頁\n"
+            "6. 撿煙頭實際持股：「煙頭買 4432 15.8 2000」登記買進 (股數可省略)、"
+            "「煙頭賣 4432 18.5」登記賣出、「煙頭持股」查看"
         )
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=hint))
 

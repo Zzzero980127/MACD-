@@ -68,15 +68,23 @@ def twse_prices(day):
         f = tables[0]["fields"]
         out = [{"Code": r[f.index("證券代號")], "ClosingPrice": r[f.index("收盤價")], "TradeVolume": r[f.index("成交股數")]}
                for r in tables[0]["data"]]
-    _PRICE_CACHE[day] = out
+    if out or day < _tw_today():   # 今天還沒收盤的空結果不記住，不然網站常駐時同一天稍晚再查也拿不到
+        _PRICE_CACHE[day] = out
     return out
+
+
+def _tw_today():
+    return (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).date()
 
 
 def tpex_prices(day):
     key = ("O", day)
-    if key not in _PRICE_CACHE:
-        _PRICE_CACHE[key] = _tpex_prices(day)
-    return _PRICE_CACHE[key]
+    if key in _PRICE_CACHE:
+        return _PRICE_CACHE[key]
+    out = _tpex_prices(day)
+    if out or day < _tw_today():
+        _PRICE_CACHE[key] = out
+    return out
 
 
 def last_close(code, day, max_back=10):

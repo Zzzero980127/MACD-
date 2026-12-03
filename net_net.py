@@ -352,6 +352,7 @@ class QuarterCache:
 
     def __init__(self, conn, placeholder="%s"):
         self.conn, self.ph = conn, placeholder
+        self.dry = False     # True = 不 commit，最後 rollback (試跑用，資料庫完全不變)
         self._exec("""CREATE TABLE IF NOT EXISTS netnet_cache (
                           period TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
                           data TEXT NOT NULL, fetched_at TEXT NOT NULL,
@@ -362,7 +363,8 @@ class QuarterCache:
         cur.execute(sql.replace("%s", self.ph), args)
         rows = cur.fetchall() if fetch else None
         cur.close()
-        self.conn.commit()
+        if not self.dry:
+            self.conn.commit()
         return rows
 
     def _put(self, period, kind, code, data):
