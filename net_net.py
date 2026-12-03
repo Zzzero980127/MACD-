@@ -45,6 +45,8 @@ EXCLUDE_INDUSTRY_CODES = {   # 依證交所產業代碼排除
     "14": "建材營造",         # 存貨是土地與房屋，會被算進流動資產，容易出現假便宜
     "17": "金融保險",         # 保險起見 (金融業本來就不在一般業的表裡)
 }
+# 名稱後面帶「*」= 面額不是 10 元 (例如長華*)，用股本 ÷ 10 算股數會錯好幾倍，先排除
+EXCLUDE_NON_10_PAR = True
 EXCLUDE_NAME_KEYWORDS = ["-創"]  # 創新板，資訊揭露與流動性不同，先排除
 MIN_AVG_LOTS = 0             # 當天成交量至少幾張 (0 = 不過濾，只在報表顯示)；單日量雜訊大，先觀察再決定
 
@@ -156,15 +158,41 @@ def load_industry(raw):
     return m
 
 
+FETCH_ERRORS = {}
+
+
+def discover_tpex_url(keyword):
+    """網址猜錯時，讀櫃買中心 swagger.json 找出含 keyword 的正確 API 路徑"""
+    spec = fetch_json(f"{TPEX}/swagger.json")
+    for path in spec.get("paths", {}):
+        if keyword in path:
+            return TPEX + path
+    return None
+
+
 def fetch_all():
     raw = {}
+    FETCH_ERRORS.clear()
     for key, url in URLS.items():
         try:
             raw[key] = fetch_json(url)
-            print(f"✅ {key}: {len(raw[key])} 筆", flush=True)
         except Exception as e:
             raw[key] = []
-            print(f"⚠️ {key} 抓取失敗：{e}", flush=True)
+            FETCH_ERRORS[key] = str(e)[:120]
+            if url.startswith(TPEX):  # 櫃買中心網址命名不一，自動查 swagger 重試
+                kw = url.rsplit("/", 1)[-1].replace("mopsfin_", "").replace("tpex_", "")
+                try:
+                    alt = discover_tpex_url(kw)
+                    if alt and alt != url:
+                        raw[key] = fetch_json(alt)
+                        FETCH_ERRORS.pop(key, None)
+                        print(f"🔁 {key} 改用 {alt}", flush=True)
+                except Exception as e2:
+                    FETCH_ERRORS[key] += f" / swagger 重試失敗：{str(e2)[:80]}"
+        if raw[key]:
+            print(f"✅ {key}: {len(raw[key])} 筆", flush=True)
+        else:
+            print(f"⚠️ {key} 抓取失敗：{FETCH_ERRORS.get(key, '回傳 0 筆')}", flush=True)
     return raw
 
 
@@ -184,6 +212,8 @@ def screen(bs, px, industry):
     drop(df[["current_assets", "total_liab", "capital"]].isna().any(axis=1) | (df["capital"] <= 0), "財報欄位缺漏")
     if EXCLUDE_KY:
         drop(df["name"].str.contains("KY", case=False, na=False), "KY 股")
+    if EXCLUDE_NON_10_PAR:
+        drop(df["name"].str.contains("*", regex=False, na=False), "面額非 10 元 (名稱帶 *)")
     for kw in EXCLUDE_NAME_KEYWORDS:
         drop(df["name"].str.contains(kw, regex=False, na=False), f"名稱含 {kw}")
     ind = df["code"].map(industry)
@@ -275,7 +305,7 @@ def run_screen():
     """給網頁用：回傳 (結果 DataFrame, 排除清單, 有效家數, 警告訊息 list)"""
     raw = fetch_all()
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
-    warnings = [f"{k} 抓取失敗" for k, v in raw.items() if not v]
+    warnings = [f"{k} 抓取失敗：{FETCH_ERRORS.get(k, '回傳 0 筆')}" for k, v in raw.items() if not v]
     if bs.empty or px.empty:
         raise RuntimeError("財報或股價抓不到資料 (請在本機跑 python net_net.py --debug-fields 檢查)")
     if not ind:
@@ -317,7 +347,7 @@ th,td{{padding:8px 10px;border-bottom:1px solid #eee;text-align:right}}
 th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;position:sticky;top:0}}
 </style></head><body>
 <h1>🚬 撿煙頭選股</h1>
-<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、資料缺漏、NCAV 為負）</p>
+<p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、面額非 10 元、資料缺漏、NCAV 為負）</p>
 {warn_html}
 <h2>可撿（P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
 <h2>觀察（P/NCAV ≤ {WATCH_MAX_P_NCAV}）{len(watch)} 檔</h2>{table(watch)}
