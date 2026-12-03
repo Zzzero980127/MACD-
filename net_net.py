@@ -34,6 +34,7 @@
 import os
 import re
 import sys
+import json
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -70,6 +71,8 @@ AR_KEEP = 0.75
 INV_KEEP = 0.50
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 FINMIND_WORKERS = 4          # 同時查幾檔；只查進入觀察門檻的股票 (約 30 多檔 × 2 次)，和 MACD 共用每小時額度
+# 質押比與 FinMind 明細一季只抓一次，存在 Postgres 的 netnet_cache 表 (撿煙頭專用，不碰 MACD 的表)
+# 「一季」= 證交所財報季別 (例如 115Q3)；季別一變就重抓，舊季資料刪掉
 
 OUTPUT_CSV = "net_net_list.csv"
 
@@ -85,7 +88,9 @@ URLS = {
     "pledge_L": f"{TWSE}/opendata/t187ap09_L",        # 董監質押比 (依比例分組，每行「代號 名稱 比例」)
     "pledge_O": f"{TPEX}/mopsfin_t187ap09_O",
 }
-TPEX_SWAGGER = "https://www.tpex.org.tw/openapi/swagger.json"  # 注意不在 /v1 底下 (/v1/swagger.json 回傳的是網頁)
+PLEDGE_KEYS = ["pledge_L", "pledge_O"]               # 一季抓一次，不跟每天的財報股價一起抓
+DAILY_KEYS = [k for k in URLS if k not in PLEDGE_KEYS]
+TPEX_SWAGGER ="https://www.tpex.org.tw/openapi/swagger.json"  # 注意不在 /v1 底下 (/v1/swagger.json 回傳的是網頁)
 
 # API 欄位名稱候選 (中英文 API 命名不一，依序比對，找不到就用 --debug-fields 看實際名稱再補)
 F_CODE = ["公司代號", "Code", "SecuritiesCompanyCode", "CompanyCode"]
@@ -214,6 +219,10 @@ def _finmind(dataset, code, start_date):
     return j.get("data", [])
 
 
+class NoFinData(RuntimeError):
+    """FinMind 確定沒有這檔的資料 (不是連線或額度問題)，本季不用再重試"""
+
+
 def fetch_finmind_one(code, period_date):
     """單一股票的明細：應收、存貨占流動資產比例，與近幾年全年營業現金流。
     period_date = 對應證交所財報季的日期 (例如 2026-09-30)；FinMind 沒有那季就用最新一季。"""
@@ -221,12 +230,12 @@ def fetch_finmind_one(code, period_date):
     bs = _finmind("TaiwanStockBalanceSheet", code, f"{today.year - 1}-01-01")
     dates = sorted({r["date"] for r in bs})
     if not dates:
-        raise RuntimeError("FinMind 沒有資產負債表")
+        raise NoFinData("FinMind 沒有資產負債表")
     use = period_date if period_date in dates else dates[-1]
     row = {r["type"]: r["value"] for r in bs if r["date"] == use}
     ca = row.get("CurrentAssets") or 0
     if ca <= 0:
-        raise RuntimeError("FinMind 流動資產為 0")
+        raise NoFinData("FinMind 流動資產為 0")
     # 應收帳款、應收票據 (含關係人)；不含「其他應收款」
     ar = sum(v or 0 for t, v in row.items()
              if not t.endswith("_per") and ("AccountsReceivable" in t or "BillsReceivable" in t or "NotesReceivable" in t))
@@ -244,6 +253,9 @@ def fetch_finmind_one(code, period_date):
             "ocf": {y: ocf[y] for y in years}}
 
 
+NODATA_PREFIX = "無資料："
+
+
 def fetch_finmind_many(codes_periods):
     """codes_periods: {代號: 財報季日期}。回傳 ({代號: 明細}, {代號: 錯誤訊息})"""
     got, errs = {}, {}
@@ -252,9 +264,13 @@ def fetch_finmind_many(codes_periods):
         code, pdate = item
         try:
             return code, fetch_finmind_one(code, pdate), None
+        except NoFinData as e:
+            return code, None, NODATA_PREFIX + str(e)[:80]
         except Exception as e:
             return code, None, str(e)[:80]
 
+    if not codes_periods:
+        return got, errs
     with ThreadPoolExecutor(FINMIND_WORKERS) as ex:
         for code, data, err in ex.map(one, codes_periods.items()):
             if data:
@@ -263,6 +279,148 @@ def fetch_finmind_many(codes_periods):
                 errs[code] = err
     print(f"✅ FinMind 明細：{len(got)} 檔成功，{len(errs)} 檔失敗", flush=True)
     return got, errs
+
+
+def current_period(bs):
+    """全市場財報裡最新的季別，例如 '115Q3'"""
+    best = None
+    for p in bs["period"].dropna().unique():
+        try:
+            y, q = (int(x) for x in str(p).split("Q"))
+        except ValueError:
+            continue
+        if best is None or (y, q) > best:
+            best = (y, q)
+    return f"{best[0]}Q{best[1]}" if best else ""
+
+
+# =============================================================================
+# 一季抓一次的快取 (Postgres)
+# =============================================================================
+class QuarterCache:
+    """netnet_cache 表：(季別, 種類, 代號) → JSON。種類 pledge 存全市場質押比 (代號 '*')；fin 存單檔 FinMind 明細"""
+
+    def __init__(self, conn, placeholder="%s"):
+        self.conn, self.ph = conn, placeholder
+        self._exec("""CREATE TABLE IF NOT EXISTS netnet_cache (
+                          period TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL,
+                          data TEXT NOT NULL, fetched_at TEXT NOT NULL,
+                          PRIMARY KEY (period, kind, code))""")
+
+    def _exec(self, sql, args=(), fetch=False):
+        cur = self.conn.cursor()
+        cur.execute(sql.replace("%s", self.ph), args)
+        rows = cur.fetchall() if fetch else None
+        cur.close()
+        self.conn.commit()
+        return rows
+
+    def _put(self, period, kind, code, data):
+        now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        self._exec("""INSERT INTO netnet_cache (period, kind, code, data, fetched_at) VALUES (%s, %s, %s, %s, %s)
+                      ON CONFLICT (period, kind, code) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at""",
+                   (period, kind, code, json.dumps(data, ensure_ascii=False), now))
+
+    def drop_other_periods(self, period):
+        self._exec("DELETE FROM netnet_cache WHERE period <> %s", (period,))
+
+    def get_pledge(self, period):
+        rows = self._exec("SELECT data, fetched_at FROM netnet_cache WHERE period = %s AND kind = 'pledge' AND code = '*'",
+                          (period,), fetch=True)
+        return (json.loads(rows[0][0]), rows[0][1]) if rows else (None, None)
+
+    def put_pledge(self, period, pledge):
+        self._put(period, "pledge", "*", pledge)
+
+    def get_fin(self, period):
+        rows = self._exec("SELECT code, data FROM netnet_cache WHERE period = %s AND kind = 'fin'", (period,), fetch=True)
+        out = {}
+        for code, data in rows:
+            d = json.loads(data)
+            if "ocf" in d:
+                d["ocf"] = {int(y): v for y, v in d["ocf"].items()}   # JSON 的 key 會變字串，轉回年份
+            out[code] = d
+        return out
+
+    def put_fin(self, period, code, data):
+        self._put(period, "fin", code, data)
+
+
+CACHE_INFO = {}   # 給網頁顯示：本季資料何時抓的、資料庫有沒有連上
+
+
+def open_cache():
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if not url:
+        return None
+    try:
+        import psycopg2
+        if "sslmode" not in url:
+            url += ("&" if "?" in url else "?") + "sslmode=require"
+        return QuarterCache(psycopg2.connect(url, connect_timeout=10))
+    except Exception as e:
+        print(f"⚠️ 撿煙頭快取資料庫連不上：{e}", flush=True)
+        CACHE_INFO["db_error"] = str(e)[:80]
+        return None
+
+
+def load_quarter_data(bs, cache):
+    """回傳 (質押比 dict, fin_loader)。有 cache 就同一季只抓一次，沒有就每次即時抓"""
+    period = current_period(bs)
+    CACHE_INFO.update(period=period, pledge_at=None, fin_cached=0, fin_fetched=0)
+
+    pledge = None
+    if cache:
+        try:
+            pledge, CACHE_INFO["pledge_at"] = cache.get_pledge(period)
+            if pledge is None:            # 新的一季：清掉舊季資料
+                cache.drop_other_periods(period)
+        except Exception as e:
+            print(f"⚠️ 讀取撿煙頭快取失敗：{e}", flush=True)
+            CACHE_INFO["db_error"] = str(e)[:80]
+            cache = None
+    if pledge is None:
+        pledge = load_pledge(fetch_all(PLEDGE_KEYS, clear_errors=False))
+        if pledge and cache:
+            try:
+                cache.put_pledge(period, pledge)
+                CACHE_INFO["pledge_at"] = "剛剛"
+            except Exception as e:
+                print(f"⚠️ 寫入質押快取失敗：{e}", flush=True)
+
+    def loader(codes_periods):
+        stored = {}
+        if cache:
+            try:
+                stored = cache.get_fin(period)
+            except Exception as e:
+                print(f"⚠️ 讀取明細快取失敗：{e}", flush=True)
+        got, errs = {}, {}
+        for c in codes_periods:
+            if c in stored:
+                if "error" in stored[c]:
+                    errs[c] = stored[c]["error"] + " (本季已確認，不再重抓)"
+                else:
+                    got[c] = stored[c]
+        missing = {c: p for c, p in codes_periods.items() if c not in stored}
+        new_got, new_errs = fetch_finmind_many(missing)
+        CACHE_INFO["fin_cached"] = len(codes_periods) - len(missing)
+        CACHE_INFO["fin_fetched"] = len(missing)
+        got.update(new_got)
+        errs.update(new_errs)
+        if cache:
+            try:
+                for c, d in new_got.items():
+                    if d["fin_date"] == missing[c]:          # FinMind 還沒更新到這季的先不存，下次再試
+                        cache.put_fin(period, c, d)
+                for c, e in new_errs.items():
+                    if e.startswith(NODATA_PREFIX):           # 確定沒資料才存；連線或額度問題下次重試
+                        cache.put_fin(period, c, {"error": e})
+            except Exception as e:
+                print(f"⚠️ 寫入明細快取失敗：{e}", flush=True)
+        return got, errs
+
+    return pledge, loader
 
 
 def period_to_date(period):
@@ -286,10 +444,14 @@ def discover_tpex_url(keyword):
     return None
 
 
-def fetch_all():
+def fetch_all(keys=None, clear_errors=True):
+    """keys = 只抓哪幾個來源 (None = 全部)"""
     raw = {}
-    FETCH_ERRORS.clear()
+    if clear_errors:
+        FETCH_ERRORS.clear()
     for key, url in URLS.items():
+        if keys is not None and key not in keys:
+            continue
         try:
             raw[key] = fetch_json(url)
         except Exception as e:
@@ -500,23 +662,97 @@ def selftest():
     assert len(finmind_warnings()) == 1
     render_html(out, excluded, 10, finmind_warnings(), "selftest")
     print("✅ selftest 2 (地雷排除) 通過", got)
+    selftest_cache()
+
+
+def selftest_cache():
+    """一季抓一次：用 SQLite 模擬 Postgres，把網路抓取換成假的並計次"""
+    import sqlite3
+    g = globals()
+    real_fetch_all, real_many = g["fetch_all"], g["fetch_finmind_many"]
+    calls = {"pledge": 0, "fin": []}
+
+    def fake_fetch_all(keys=None, clear_errors=True):
+        calls["pledge"] += 1
+        return {"pledge_L": [{"百分比": "20 以下", "公司名稱": "1111      甲  3.50\r\n"}], "pledge_O": []}
+
+    def fake_many(cp):
+        calls["fin"].append(set(cp))
+        d = {"ar_ratio": 0.1, "inv_ratio": 0.1, "ocf": {2024: 1, 2025: 1}}
+        got = {"A": {**d, "fin_date": cp["A"]}} if "A" in cp else {}          # 有當季資料 → 存
+        if "B" in cp:
+            got["B"] = {**d, "fin_date": "2000-01-01"}                          # FinMind 還沒更新 → 不存
+        errs = {}
+        if "C" in cp:
+            errs["C"] = NODATA_PREFIX + "沒有資產負債表"                         # 確定沒資料 → 存，不再重抓
+        if "D" in cp:
+            errs["D"] = "HTTP 402 額度用完"                                      # 暫時性錯誤 → 不存，下次重試
+        return got, errs
+
+    g["fetch_all"], g["fetch_finmind_many"] = fake_fetch_all, fake_many
+    try:
+        cache = QuarterCache(sqlite3.connect(":memory:"), placeholder="?")
+        ask = {"A": "2026-09-30", "B": "2026-09-30", "C": "2026-09-30", "D": "2026-09-30"}
+
+        def run(period):
+            pledge, loader = load_quarter_data(pd.DataFrame({"period": [period, "115Q1"]}), cache)
+            return pledge, loader(ask)
+
+        pledge, (got, errs) = run("115Q3")               # 第 1 次：全部抓
+        assert pledge == {"1111": 3.5} and calls["pledge"] == 1, calls
+        assert calls["fin"][-1] == {"A", "B", "C", "D"} and set(got) == {"A", "B"} and set(errs) == {"C", "D"}
+        assert got["A"]["ocf"] == {2024: 1, 2025: 1}
+
+        pledge, (got, errs) = run("115Q3")               # 同一季第 2 次：質押不抓，明細只補 B、D
+        assert pledge == {"1111": 3.5} and calls["pledge"] == 1, calls
+        assert calls["fin"][-1] == {"B", "D"}, calls["fin"][-1]
+        assert got["A"]["ocf"] == {2024: 1, 2025: 1}, got["A"]       # 從資料庫讀回來，年份要是數字
+        assert "本季已確認" in errs["C"]
+        assert CACHE_INFO["fin_cached"] == 2 and CACHE_INFO["fin_fetched"] == 2
+
+        run("115Q4")                                      # 換季：全部重抓、舊季刪掉
+        assert calls["pledge"] == 2 and calls["fin"][-1] == {"A", "B", "C", "D"}, calls
+        left = cache._exec("SELECT DISTINCT period FROM netnet_cache", fetch=True)
+        assert left == [("115Q4",)], left
+    finally:
+        g["fetch_all"], g["fetch_finmind_many"] = real_fetch_all, real_many
+    print("✅ selftest 3 (一季抓一次的快取) 通過")
 
 
 def run_screen():
     """給網頁用：回傳 (結果 DataFrame, 排除清單, 有效家數, 警告訊息 list)"""
-    raw = fetch_all()
+    CACHE_INFO.clear()
+    raw = fetch_all(DAILY_KEYS)
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
-    pledge = load_pledge(raw)
     warnings = [f"{k} 抓取失敗：{FETCH_ERRORS.get(k, '回傳 0 筆')}" for k, v in raw.items() if not v]
     if bs.empty or px.empty:
         raise RuntimeError("財報或股價抓不到資料 (請在本機跑 python net_net.py --debug-fields 檢查)")
     if not ind:
         warnings.append("產業別抓不到，營建股這次沒有被排除")
-    if not pledge:
-        warnings.append("董監質押比抓不到，這次沒有排除高質押")
-    out, excluded = screen(bs, px, ind, pledge, fetch_finmind_many)
+    cache = open_cache()
+    if not cache:
+        warnings.append("撿煙頭快取資料庫連不上，質押與現金流這次是即時抓的、沒有存起來"
+                        + (f"：{CACHE_INFO['db_error']}" if CACHE_INFO.get("db_error") else " (沒有 DATABASE_URL)"))
+    try:
+        pledge, loader = load_quarter_data(bs, cache)
+        if not pledge:
+            warnings.append("董監質押比抓不到，這次沒有排除高質押")
+        out, excluded = screen(bs, px, ind, pledge, loader)
+    finally:
+        if cache:
+            cache.conn.close()
     warnings += finmind_warnings()
     return out, excluded, len(bs.merge(px, on="code")), warnings
+
+
+def cache_note():
+    """網頁上那行小字：本季資料是什麼時候抓的"""
+    if not CACHE_INFO.get("period"):
+        return ""
+    at = CACHE_INFO.get("pledge_at")
+    at = f"{at} (UTC)" if at and at != "剛剛" else (at or "未存")
+    return (f"質押與現金流資料：{CACHE_INFO['period']} 季，一季抓一次；質押比抓取於 {at}；"
+            f"明細這次讀快取 {CACHE_INFO.get('fin_cached', 0)} 檔、新抓 {CACHE_INFO.get('fin_fetched', 0)} 檔")
 
 
 def finmind_warnings():
@@ -569,6 +805,7 @@ th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;
 </style></head><body>
 <h1>🚬 撿煙頭選股</h1>
 <p class="muted">更新：{updated_at}｜有財報+股價 {total} 家，排除 {len(excluded)} 家（KY、營建、金融、生技、面額非 10 元、資料缺漏、NCAV 為負、董監質押 ≥ {PLEDGE_MAX_PCT:g}%、營業現金流近 {OCF_YEARS} 年有 {OCF_MAX_NEG_YEARS + 1} 年以上為負）</p>
+<p class="muted">{_h.escape(cache_note())}</p>
 {warn_html}
 <h2>可撿（打折後 P/NCAV ≤ {BUY_MAX_P_NCAV}）{len(buy)} 檔</h2>{note}{table(buy)}
 <h2>觀察（P/NCAV ≤ {WATCH_MAX_P_NCAV}）{len(watch)} 檔</h2>{table(watch)}
@@ -580,20 +817,24 @@ th:nth-child(-n+3),td:nth-child(-n+3){{text-align:left}} th{{background:#fafafa;
 def main():
     if "--selftest" in sys.argv:
         return selftest()
-    raw = fetch_all()
     if "--debug-fields" in sys.argv:
-        return debug_fields(raw)
+        return debug_fields(fetch_all())
+    raw = fetch_all(DAILY_KEYS)
     bs, px, ind = load_balance_sheets(raw), load_prices(raw), load_industry(raw)
     if bs.empty or px.empty:
         print("❌ 財報或股價抓不到資料，請用 --debug-fields 檢查 API 回傳的欄位名稱")
         sys.exit(1)
     if not ind:
         print("⚠️ 產業別抓不到，營建股這次不會被排除，請留意名單中的建設公司")
-    pledge = load_pledge(raw)
+    cache = open_cache()   # 本機沒設 DATABASE_URL 就每次即時抓
+    pledge, loader = load_quarter_data(bs, cache)
     if not pledge:
         print("⚠️ 董監質押比抓不到，這次沒有排除高質押")
     total = len(bs.merge(px, on="code"))
-    out, excluded = screen(bs, px, ind, pledge, fetch_finmind_many)
+    out, excluded = screen(bs, px, ind, pledge, loader)
+    if cache:
+        cache.conn.close()
+    print(f"ℹ️ {cache_note()}" + ("" if cache else " (沒有連資料庫，沒存)"))
     for w in finmind_warnings():
         print(f"⚠️ {w}")
     report(out, excluded, total)
