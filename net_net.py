@@ -229,11 +229,13 @@ class NoFinData(RuntimeError):
     """FinMind 確定沒有這檔的資料 (不是連線或額度問題)，本季不用再重試"""
 
 
-def fetch_finmind_one(code, period_date):
+def fetch_finmind_one(code, period_date, ocf_before_year=None):
     """單一股票的明細：應收、存貨占流動資產比例，與近幾年全年營業現金流。
-    period_date = 對應證交所財報季的日期 (例如 2026-09-30)；FinMind 沒有那季就用最新一季。"""
+    period_date = 對應證交所財報季的日期 (例如 2026-09-30)；FinMind 沒有那季就用最新一季。
+    ocf_before_year = 回測用：只看這一年以前的全年現金流 (避免用到買進當下還沒公布的年報)"""
     today = datetime.date.today()
-    bs = _finmind("TaiwanStockBalanceSheet", code, f"{today.year - 1}-01-01")
+    base_year = int(period_date[:4]) if period_date else today.year
+    bs = _finmind("TaiwanStockBalanceSheet", code, f"{base_year - 1}-01-01")
     dates = sorted({r["date"] for r in bs})
     if not dates:
         raise NoFinData("FinMind 沒有資產負債表")
@@ -248,12 +250,14 @@ def fetch_finmind_one(code, period_date):
     inv = row.get("Inventories") or 0
 
     # 現金流量表是「當年累計」，12/31 那筆就是全年數字
-    cf = _finmind("TaiwanStockCashFlowsStatement", code, f"{today.year - OCF_YEARS - 1}-01-01")
+    cf = _finmind("TaiwanStockCashFlowsStatement", code, f"{(ocf_before_year or today.year) - OCF_YEARS - 1}-01-01")
     ocf = {}
     for t in ("NetCashInflowFromOperatingActivities", "CashFlowsFromOperatingActivities"):
         for r in cf:
             if r["type"] == t and r["date"].endswith("-12-31"):
-                ocf[int(r["date"][:4])] = r["value"]
+                y = int(r["date"][:4])
+                if ocf_before_year is None or y < ocf_before_year:
+                    ocf[y] = r["value"]
     years = sorted(ocf)[-OCF_YEARS:]
     return {"ar_ratio": ar / ca, "inv_ratio": inv / ca, "fin_date": use,
             "ocf": {y: ocf[y] for y in years}}
@@ -262,14 +266,14 @@ def fetch_finmind_one(code, period_date):
 NODATA_PREFIX = "無資料："
 
 
-def fetch_finmind_many(codes_periods):
+def fetch_finmind_many(codes_periods, ocf_before_year=None):
     """codes_periods: {代號: 財報季日期}。回傳 ({代號: 明細}, {代號: 錯誤訊息})"""
     got, errs = {}, {}
 
     def one(item):
         code, pdate = item
         try:
-            return code, fetch_finmind_one(code, pdate), None
+            return code, fetch_finmind_one(code, pdate, ocf_before_year), None
         except NoFinData as e:
             return code, None, NODATA_PREFIX + str(e)[:80]
         except Exception as e:
