@@ -23,6 +23,7 @@
 用法：
     python backtest_netnet_sim.py 2026               # 從 2026 年第一個換股日 (4/1，用 114 年年報) 跑到今天
     python backtest_netnet_sim.py 2026 2026-09-30    # 指定結束日
+    python backtest_netnet_sim.py 2019 --watch       # 對照組：「觀察」也買 (P/NCAV ≤ 1 全買)，其他規則一樣，檔名多 _watch
 """
 
 import os
@@ -194,13 +195,13 @@ def max_drawdown(values):
     return mdd * 100
 
 
-def run(start_year=2026, end=None):
+def run(start_year=2026, end=None, buy_watch=False):
     end = end or bt._tw_today()
     reb = rebalance_days(start_year, end)
     if not reb:
         sys.exit(f"{start_year} 年到 {end} 之間沒有換股日")
     first = min(reb)
-    print(f"📅 撿煙頭完整規則回測｜{first} → {end}｜換股日：" +
+    print(f"📅 撿煙頭完整規則回測{'（對照組：可撿＋觀察都買）' if buy_watch else ''}｜{first} → {end}｜換股日：" +
           "、".join(f"{d:%m/%d} ({ry}Q{s})" for d, (ry, s) in sorted(reb.items())), flush=True)
     print("   (第一次跑要抓每天的全市場股價，約 15～25 分鐘；之後重跑用存檔，很快)\n", flush=True)
 
@@ -280,7 +281,7 @@ def run(start_year=2026, end=None):
                 bench = {"shares": CAPITAL / (bp * (1 + BUY_FEE)), "last": bp}
             equity = cash + sum(p["shares"] * p["last"] for p in pos.values())
             size = equity / nn.MAX_POSITIONS
-            picks = out[out["tier"] == "可撿"]
+            picks = out[out["tier"].isin(["可撿", "觀察"] if buy_watch else ["可撿"])]
             bought, skipped = [], []
             for _, r in picks.iterrows():
                 if r["code"] in pos:
@@ -297,9 +298,9 @@ def run(start_year=2026, end=None):
                 pos[r["code"]] = {"name": r["name"], "shares": shares, "buy_day": d, "buy_price": r["close"],
                                   "cost": cost, "ncav_buy": r["ncav_ps"], "ncav_now": r["ncav_ps"],
                                   "pending": None, "last": r["close"], "div": ""}
-                bought.append(f"{r['code']} {r['name']} {r['close']} (打折後 P/NCAV {r['adj_p_ncav']})")
+                bought.append(f"{r['code']} {r['name']} {r['close']} ({r['tier']}，P/NCAV {r['p_ncav']}、打折後 {r['adj_p_ncav']})")
             lm = [f"{c} {n}" for c, n, w in excluded if w.startswith(nn.LANDMINE_PREFIXES)]
-            line = (f"   可撿 {len(picks)} 檔、觀察 {(out['tier'] == '觀察').sum()} 檔｜{pnote}\n"
+            line = (f"   可撿 {(out['tier'] == '可撿').sum()} 檔、觀察 {(out['tier'] == '觀察').sum()} 檔｜{pnote}\n"
                     f"   買進：{'、'.join(bought) or '無'}"
                     + (f"\n   沒買：{'、'.join(skipped)}" if skipped else "")
                     + (f"\n   地雷排除：{'、'.join(lm)}" if lm else "")
@@ -333,7 +334,7 @@ def run(start_year=2026, end=None):
                  "ret_pct": round((p["shares"] * p["last"] / p["cost"] - 1) * 100, 2), "div": p["div"]}
                 for c, p in pos.items()]
         print(pd.DataFrame(rows).to_string(index=False))
-    tag = f"{start_year}"
+    tag = f"{start_year}" + ("_watch" if buy_watch else "")
     tr.to_csv(f"backtest_netnet_sim_{tag}_trades.csv", index=False, encoding="utf-8-sig")
     cv.to_csv(f"backtest_netnet_sim_{tag}_curve.csv", index=False, encoding="utf-8-sig")
     print(f"\n💾 明細：backtest_netnet_sim_{tag}_trades.csv、backtest_netnet_sim_{tag}_curve.csv")
@@ -342,6 +343,7 @@ def run(start_year=2026, end=None):
 
 
 if __name__ == "__main__":
-    y = int(sys.argv[1]) if len(sys.argv) > 1 else 2026
-    e = datetime.date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 else None
-    run(y, e)
+    args = [a for a in sys.argv[1:] if a != "--watch"]
+    y = int(args[0]) if args else 2026
+    e = datetime.date.fromisoformat(args[1]) if len(args) > 1 else None
+    run(y, e, buy_watch="--watch" in sys.argv)
