@@ -4,3 +4,4 @@ backtest_trades.csv
 .env
 rescore_trades.csv
 net_net_list.csv
+backtest_netnet_*.csv
