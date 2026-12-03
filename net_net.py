@@ -17,7 +17,7 @@
     上櫃資產負債表  TPEx OpenAPI  mopsfin_t187ap07_O_ci
     上市/上櫃收盤價 TWSE STOCK_DAY_ALL / TPEx 上櫃收盤行情
     上市/上櫃基本資料 (產業別) t187ap03_L / mopsfin_t187ap03_O
-    上市/上櫃董監質押比 t187ap09_L / mopsfin_t187ap09_O
+    上市/上櫃董監事持股餘額明細 (算質押比) t187ap11_L / mopsfin_t187ap11_O
     應收、存貨明細與現金流量表：FinMind (一檔一檔查，只查進觀察門檻的約 30 多檔；
                                有 FINMIND_API_TOKEN 就帶上，和 MACD 共用每小時額度)
 
@@ -32,7 +32,6 @@
 """
 
 import os
-import re
 import sys
 import json
 import datetime
@@ -73,6 +72,7 @@ FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 FINMIND_WORKERS = 4          # 同時查幾檔；只查進入觀察門檻的股票 (約 30 多檔 × 2 次)，和 MACD 共用每小時額度
 # 質押比與 FinMind 明細一季只抓一次，存在 Postgres 的 netnet_cache 表 (撿煙頭專用，不碰 MACD 的表)
 # 「一季」= 證交所財報季別 (例如 115Q3)；季別一變就重抓，舊季資料刪掉
+CACHE_VERSION = 2            # 存的資料格式或來源改了就 +1，部署後會當成新的一季重抓 (v2：質押改用每月明細)
 
 OUTPUT_CSV = "net_net_list.csv"
 
@@ -85,8 +85,10 @@ URLS = {
     "px_O":    f"{TPEX}/tpex_mainboard_daily_close_quotes",
     "info_L":  f"{TWSE}/opendata/t187ap03_L",
     "info_O":  f"{TPEX}/mopsfin_t187ap03_O",
-    "pledge_L": f"{TWSE}/opendata/t187ap09_L",        # 董監質押比 (依比例分組，每行「代號 名稱 比例」)
-    "pledge_O": f"{TPEX}/mopsfin_t187ap09_O",
+    # 董監事持股餘額明細 (每月更新，每位董監一行，含設質股數)。
+    # 不用 t187ap09「質權設定彙總表」：2026-12 檢查時它停在 8/19 沒更新
+    "pledge_L": f"{TWSE}/opendata/t187ap11_L",
+    "pledge_O": f"{TPEX}/mopsfin_t187ap11_O",
 }
 PLEDGE_KEYS = ["pledge_L", "pledge_O"]               # 一季抓一次，不跟每天的財報股價一起抓
 DAILY_KEYS = [k for k in URLS if k not in PLEDGE_KEYS]
@@ -98,6 +100,7 @@ F_NAME = ["公司名稱", "公司簡稱", "Name", "CompanyName", "CompanyAbbrevi
 F_CUR_ASSETS = ["流動資產"]
 F_TOTAL_LIAB = ["負債總額", "負債總計", "負債合計"]
 F_CAPITAL = ["股本"]
+F_NCI = ["非控制權益"]
 F_YEAR = ["年度"]
 F_SEASON = ["季別"]
 F_CLOSE = ["ClosingPrice", "Close", "收盤價"]
@@ -160,6 +163,7 @@ def load_balance_sheets(raw):
                 "current_assets": to_num(pick(r, F_CUR_ASSETS)),
                 "total_liab": to_num(pick(r, F_TOTAL_LIAB)),
                 "capital": to_num(pick(r, F_CAPITAL)),
+                "nci": to_num(pick(r, F_NCI)) or 0.0,   # 空白 = 沒有子公司少數股東
             })
     return pd.DataFrame(rows)
 
@@ -187,20 +191,22 @@ def load_industry(raw):
     return m
 
 
-_PLEDGE_LINE = re.compile(r"^\s*([0-9A-Z]{4,6})\s+.*?\s([\d.]+)\s*$")
-
-
 def load_pledge(raw):
-    """董監質押比 {代號: 百分比}。原始資料依比例分組，公司欄位是多行文字「3040  遠見  99.36」"""
-    m = {}
+    """董監質押比 {代號: 百分比} = 董事、監察人的設質股數合計 ÷ 目前持股合計
+    (跟證交所 t187ap09 彙總表同一個定義；2026-12 比對：1971 家裡 1598 家差距 < 1 個百分點，其餘是月份不同的真實變動)"""
+    agg = {}
     for key in ("pledge_L", "pledge_O"):
         for r in raw.get(key, []):
-            for v in r.values():
-                for line in str(v).splitlines():
-                    hit = _PLEDGE_LINE.match(line)
-                    if hit:
-                        m[hit.group(1)] = float(hit.group(2))
-    return m
+            title = str(r.get("職稱", ""))
+            if "董事" not in title and "監察人" not in title:   # 經理人、大股東不算
+                continue
+            code = norm_code(pick(r, F_CODE))
+            if not code:
+                continue
+            a = agg.setdefault(code, [0.0, 0.0])
+            a[0] += to_num(r.get("設質股數")) or 0
+            a[1] += to_num(r.get("目前持股")) or 0
+    return {c: round(p / h * 100, 2) if h else 0.0 for c, (p, h) in agg.items()}
 
 
 def _finmind_token():
@@ -379,6 +385,7 @@ def load_quarter_data(bs, cache):
     """回傳 (質押比 dict, fin_loader)。有 cache 就同一季只抓一次，沒有就每次即時抓"""
     period = current_period(bs)
     CACHE_INFO.update(period=period, pledge_at=None, fin_cached=0, fin_fetched=0)
+    period = f"{period}/v{CACHE_VERSION}"     # 資料庫裡的 key；版本不同就跟換季一樣重抓
 
     pledge = None
     if cache:
@@ -519,7 +526,9 @@ def screen(bs, px, industry, pledge=None, fin_loader=None):
 
     df = df.copy()
     df["shares"] = df["capital"] / PAR_VALUE           # 與財報同單位，下面相除後抵銷
-    df["ncav"] = df["current_assets"] - df["total_liab"]
+    # 合併財報把子公司流動資產 100% 算進來，但子公司其他股東那份 (非控制權益) 不屬於母公司股東，要扣掉
+    # (全部扣掉略偏保守：子公司股東分到的不全是流動資產。煙頭寧可錯過也不要買錯)
+    df["ncav"] = df["current_assets"] - df["total_liab"] - df["nci"]
     df["ncav_ps"] = df["ncav"] / df["shares"]
     drop(df["ncav_ps"] <= 0, "淨流動資產為負")
     df = df.copy()
@@ -550,7 +559,7 @@ def screen(bs, px, industry, pledge=None, fin_loader=None):
             elif len(ocf) < OCF_YEARS:
                 df.at[i, "note"] = f"現金流只有 {len(ocf)} 年資料"
             adj_ca = r["current_assets"] * (1 - (1 - AR_KEEP) * f["ar_ratio"] - (1 - INV_KEEP) * f["inv_ratio"])
-            df.at[i, "adj_ncav_ps"] = (adj_ca - r["total_liab"]) / r["shares"]
+            df.at[i, "adj_ncav_ps"] = (adj_ca - r["total_liab"] - r["nci"]) / r["shares"]
         drop(neg_mask, f"營業現金流近 {OCF_YEARS} 年有 {OCF_MAX_NEG_YEARS + 1} 年以上為負")
         df = df.copy()
 
@@ -643,8 +652,16 @@ def selftest():
     for code, name in (("6666", "庫存己"), ("7777", "質押庚"), ("8888", "燒錢辛")):
         raw["bs_L"].append({"年度": "115", "季別": "3", "公司代號": code, "公司名稱": name, **cheap})
         raw["px_L"].append({"Code": code, "Name": name, "ClosingPrice": "4.00", "TradeVolume": "1000"})
-    raw["pledge_L"] = [{"百分比": "40 以上", "公司名稱": "7777      質押庚  45.10\r\n"},
-                       {"百分比": "20 以下", "公司名稱": "1111      便宜甲  3.50\r\n6666      庫存己  0.00\r\n"}]
+    def holder(code, title, held, pledged):
+        return {"公司代號": code, "職稱": title, "目前持股": str(held), "設質股數": str(pledged)}
+    raw["pledge_L"] = [
+        holder("7777", "董事長本人", 1000, 600), holder("7777", "董事本人", 1000, 302),   # (600+302)/2000 = 45.1%
+        holder("7777", "總經理", 5000, 5000),                                          # 經理人不算
+        holder("1111", "董事本人", 2000, 70), holder("6666", "監察人本人", 500, 0),
+    ]
+    # 子公司少數股東占很多的集團：每股 NCAV 8 → 扣掉非控制權益 600000 後 (1000000-200000-600000)/100000 = 2，股價 4 → 不入選
+    raw["bs_L"].append({"年度": "115", "季別": "3", "公司代號": "9999", "公司名稱": "集團壬", **cheap, "非控制權益": "600,000"})
+    raw["px_L"].append({"Code": "9999", "Name": "集團壬", "ClosingPrice": "4.00", "TradeVolume": "1000"})
     pos = {2023: 1, 2024: 1, 2025: 1}
     fake = {
         "1111": {"ar_ratio": 0.2, "inv_ratio": 0.2, "ocf": pos, "fin_date": ""},          # 打折後 0.615 → 仍可撿
@@ -666,7 +683,7 @@ def selftest():
     assert got["1111"] == ("可撿", 0.615), got
     assert got["6666"] == ("觀察", 0.8), got
     assert got["5555"][0] == "觀察" and pd.isna(got["5555"][1]), got
-    assert set(got) == {"1111", "6666", "5555"}, got
+    assert set(got) == {"1111", "6666", "5555"}, got     # 9999 扣掉非控制權益後太貴，不在名單
     assert {e[0] for e in excluded} >= {"7777", "8888"}, excluded
     assert "7777" not in asked, "質押排除的不該再去查 FinMind"
     assert out.loc[out.code == "5555", "note"].iloc[0].startswith("缺明細")
@@ -685,7 +702,7 @@ def selftest_cache():
 
     def fake_fetch_all(keys=None, clear_errors=True):
         calls["pledge"] += 1
-        return {"pledge_L": [{"百分比": "20 以下", "公司名稱": "1111      甲  3.50\r\n"}], "pledge_O": []}
+        return {"pledge_L": [{"公司代號": "1111", "職稱": "董事本人", "目前持股": "1000", "設質股數": "35"}], "pledge_O": []}
 
     def fake_many(cp):
         calls["fin"].append(set(cp))
@@ -709,8 +726,10 @@ def selftest_cache():
             pledge, loader = load_quarter_data(pd.DataFrame({"period": [period, "115Q1"]}), cache)
             return pledge, loader(ask)
 
-        pledge, (got, errs) = run("115Q3")               # 第 1 次：全部抓
-        assert pledge == {"1111": 3.5} and calls["pledge"] == 1, calls
+        cache.put_pledge("115Q3", {"1111": 99.0})        # 模擬資料庫裡有舊版 (沒版本號) 的資料
+        pledge, (got, errs) = run("115Q3")               # 第 1 次：版本不同 → 全部重抓、舊版刪掉
+        assert pledge == {"1111": 3.5} and calls["pledge"] == 1, (pledge, calls)
+        assert ("115Q3",) not in cache._exec("SELECT DISTINCT period FROM netnet_cache", fetch=True)
         assert calls["fin"][-1] == {"A", "B", "C", "D"} and set(got) == {"A", "B"} and set(errs) == {"C", "D"}
         assert got["A"]["ocf"] == {2024: 1, 2025: 1}
 
@@ -724,7 +743,7 @@ def selftest_cache():
         run("115Q4")                                      # 換季：全部重抓、舊季刪掉
         assert calls["pledge"] == 2 and calls["fin"][-1] == {"A", "B", "C", "D"}, calls
         left = cache._exec("SELECT DISTINCT period FROM netnet_cache", fetch=True)
-        assert left == [("115Q4",)], left
+        assert left == [(f"115Q4/v{CACHE_VERSION}",)], left
     finally:
         g["fetch_all"], g["fetch_finmind_many"] = real_fetch_all, real_many
     print("✅ selftest 3 (一季抓一次的快取) 通過")
