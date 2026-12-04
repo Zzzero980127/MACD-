@@ -31,7 +31,7 @@ for (ry, s), m in cum.items():
     quarter[(ry, s)] = {c: (v - (prev.get(c) if prev else 0) if v is not None and (s == 1 or prev.get(c) is not None) else None)
                         for c, v in m.items()}
 seasons = sorted(quarter)
-ttm = pd.DataFrame(np.nan, index=cal, columns=codes)
+snap = {}
 for i, (ry, s) in enumerate(seasons):
     last4 = seasons[max(0, i - 3):i + 1]
     if len(last4) < 4 or last4[0] != ((ry - 1, s) if s == 4 else (ry - 1, s + 1)):
@@ -45,7 +45,8 @@ for i, (ry, s) in enumerate(seasons):
     day = pd.Timestamp(y, *AVAIL[s])
     pos = cal.searchsorted(day)
     if pos < len(cal):
-        ttm.loc[cal[pos]:, list(vals)] = pd.Series(vals)
+        snap[cal[pos]] = pd.Series(vals, dtype=float)
+ttm = pd.DataFrame(snap).T.reindex(columns=codes).reindex(cal).ffill()
 print(f"EPS 季數 {len(seasons)}：{seasons[0]}～{seasons[-1]}")
 
 close = data.close

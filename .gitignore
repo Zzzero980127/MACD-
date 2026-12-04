@@ -6,3 +6,4 @@ rescore_trades.csv
 net_net_list.csv
 backtest_netnet_*.csv
 backtest_cache/
+dip_backtest/ttm_eps.pkl
