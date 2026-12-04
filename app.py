@@ -449,6 +449,38 @@ def netnet_check():
     threading.Thread(target=_netnet_daily, args=(force,), daemon=True).start()
     return "✅ 撿煙頭每日檢查已在後台啟動", 200
 
+# 📉 錯殺股 (大跌撿好股) 每日檢查：cron-job.org 每個交易日台灣時間 17:00 以後打這裡。平常沒事不推播，
+#    大盤跌 15% 預告一次、跌超過 20% 每天推錯殺名單。跟 MACD、撿煙頭互相獨立。?dry=1 試跑；?force=1 同一天重跑
+def _dip_daily(force):
+    try:
+        import dip_alert
+        msg = dip_alert.run_daily(push_fn=lambda t: line_bot_api.broadcast(TextSendMessage(text=t)), force=force)
+        print(f"✅ [Dip Daily] {msg[:80]}", flush=True)
+    except Exception as e:
+        print(f"❌ [Dip Daily] 失敗: {e}", flush=True)
+        try:
+            line_bot_api.broadcast(TextSendMessage(text=f"📉 錯殺股每日檢查失敗：{str(e)[:200]}"))
+        except Exception:
+            pass
+
+@app.route("/dip-check", methods=['GET', 'POST'])
+def dip_check():
+    force = request.args.get("force") == "1"
+    if request.args.get("dry") == "1":
+        import dip_alert
+        return dip_alert.run_daily(dry=True), 200, {"Content-Type": "text/plain; charset=utf-8"}
+    threading.Thread(target=_dip_daily, args=(force,), daemon=True).start()
+    return "✅ 錯殺股每日檢查已在後台啟動", 200
+
+def _dip_now_push(user_id):
+    """LINE「錯殺」：抓資料要十幾秒，先回「掃描中」，算完再推給這個人"""
+    try:
+        import dip_alert
+        text = dip_alert.now_report()
+    except Exception as e:
+        text = f"📉 錯殺股名單產生失敗：{str(e)[:200]}"
+    line_bot_api.push_message(user_id, TextSendMessage(text=text))
+
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     user_msg = event.message.text.strip()
@@ -480,6 +512,19 @@ def handle_message(event):
             reply_msg = f"🚬 撿煙頭持股指令失敗：{str(e)[:200]}"
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
 
+    elif user_msg in ["錯殺", "錯殺股"]:
+        threading.Thread(target=_dip_now_push, args=(event.source.user_id,), daemon=True).start()
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text="📉 錯殺股名單掃描中，約 20 秒後傳給你"))
+
+    elif user_msg.startswith(("錯殺買", "錯殺賣", "錯殺持股")):
+        # 錯殺股持股登記 (要放在單檔查詢前面)
+        try:
+            import dip_alert
+            reply_msg = dip_alert.handle_line_command(user_msg, STOCK_MAP)
+        except Exception as e:
+            reply_msg = f"📉 錯殺股持股指令失敗：{str(e)[:200]}"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
     elif re.match(r'^\d{4}$', user_msg) or (len(user_msg) >= 2 and not user_msg.isdigit()):
         reply_msg = query_single_stock(user_msg)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
@@ -493,7 +538,8 @@ def handle_message(event):
             "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄\n"
             "5. 輸入「煙頭」：開啟撿煙頭選股網頁\n"
             "6. 撿煙頭實際持股：「煙頭買 4432 15.8 2000」登記買進 (股數可省略)、"
-            "「煙頭賣 4432 18.5」登記賣出、「煙頭持股」查看"
+            "「煙頭賣 4432 18.5」登記賣出、「煙頭持股」查看\n"
+            "7. 輸入「錯殺」：大跌時被錯殺的好股票名單；「錯殺買 6261 62.2 5」登記買進、「錯殺賣 6261 80」、「錯殺持股」"
         )
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=hint))
 
