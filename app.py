@@ -320,6 +320,86 @@ def callback():
         abort(400)
     return 'OK', 200
 
+# 🚬 撿煙頭網頁：結果快取 12 小時；過期或 ?refresh=1 時在背景重抓，網頁先顯示舊資料加「更新中」，不會卡住
+#    最後一份網頁也存在資料庫 (netnet_cache)，Render 休眠或重新部署後記憶體清空，仍有舊資料可先顯示
+_NETNET_CACHE = {"html": None, "at": None, "running": False, "error": None, "failed_at": None, "db_checked": False}
+_NETNET_LOCK = threading.Lock()
+NETNET_CACHE_HOURS = 12
+NETNET_RELOAD_SEC = 15   # 更新中時，網頁幾秒後自動重新整理
+NETNET_RETRY_MIN = 10    # 更新失敗後幾分鐘內不自動重試 (避免資料源掛掉時一直重抓)；?refresh=1 可立刻重試
+
+def _tw_now():
+    return datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+
+def _netnet_refresh():
+    import net_net
+    now = _tw_now()
+    try:
+        html = net_net.build_page(now.strftime("%Y-%m-%d %H:%M"))
+        with _NETNET_LOCK:
+            _NETNET_CACHE.update(html=html, at=now, error=None, failed_at=None)
+        print("✅ [NetNet] 背景更新完成", flush=True)
+    except Exception as e:
+        print(f"❌ [NetNet] 篩選失敗: {e}", flush=True)
+        with _NETNET_LOCK:
+            _NETNET_CACHE.update(error=str(e)[:150], failed_at=_tw_now())
+    finally:
+        with _NETNET_LOCK:
+            _NETNET_CACHE["running"] = False
+
+def _netnet_start_refresh():
+    """已經在更新就不重複開"""
+    with _NETNET_LOCK:
+        if _NETNET_CACHE["running"]:
+            return
+        _NETNET_CACHE["running"] = True
+    threading.Thread(target=_netnet_refresh, daemon=True).start()
+
+@app.route("/netnet", methods=['GET'])
+def netnet_page():
+    import net_net
+    import html as _h
+    tw_now = _tw_now()
+
+    # 主機剛醒來：記憶體是空的，先從資料庫拿上一份
+    with _NETNET_LOCK:
+        need_db = not _NETNET_CACHE["html"] and not _NETNET_CACHE["db_checked"]
+        _NETNET_CACHE["db_checked"] = True
+    if need_db:
+        html, at = net_net.load_saved_page()
+        if html:
+            with _NETNET_LOCK:
+                if not _NETNET_CACHE["html"]:
+                    _NETNET_CACHE.update(html=html, at=datetime.datetime.strptime(at, "%Y-%m-%d %H:%M"))
+
+    with _NETNET_LOCK:
+        at, failed_at = _NETNET_CACHE["at"], _NETNET_CACHE["failed_at"]
+    fresh = at and (tw_now - at).total_seconds() < NETNET_CACHE_HOURS * 3600
+    recently_failed = failed_at and (tw_now - failed_at).total_seconds() < NETNET_RETRY_MIN * 60
+    if request.args.get("refresh") == "1" or (not fresh and not recently_failed):
+        _netnet_start_refresh()
+
+    with _NETNET_LOCK:
+        html, at, running, error = (_NETNET_CACHE[k] for k in ("html", "at", "running", "error"))
+    headers = {"Content-Type": "text/html; charset=utf-8"}
+
+    if not html:   # 完全沒有舊資料 (第一次使用)
+        if running:
+            return net_net.waiting_page("第一次產生名單中，約需 5 秒～1 分鐘，頁面會自動重新整理…", NETNET_RELOAD_SEC), 200, headers
+        return net_net.waiting_page(f"⚠️ 撿煙頭篩選失敗：{error}（{NETNET_RETRY_MIN} 分鐘後打開會自動再試，"
+                                    f"或在網址後加 ?refresh=1 立刻重試）", 0), 500, headers
+
+    shown = at.strftime("%Y-%m-%d %H:%M")
+    style = "background:#e8f1ff;padding:8px 10px;border-radius:6px;font-size:13px;margin-bottom:8px"
+    if running:
+        banner = f"<p style='{style}'>🔄 更新中…目前顯示的是 {shown} 的資料，完成後頁面會自動重新整理</p>"
+        return net_net.with_banner(html, banner, NETNET_RELOAD_SEC), 200, headers
+    if error:
+        banner = (f"<p style='{style};background:#fff4d6'>⚠️ 上次更新失敗：{_h.escape(error)}。"
+                  f"目前顯示的是 {shown} 的資料（{NETNET_RETRY_MIN} 分鐘後會自動再試，或加 ?refresh=1 立刻重試）</p>")
+        return net_net.with_banner(html, banner), 200, headers
+    return html, 200, headers
+
 def background_job():
     """在背景執行選股任務與模擬倉運算的封裝函式"""
     # 1. 執行每日 AI 選股與 LINE 推播
@@ -346,6 +426,29 @@ def trigger_job():
     thread.start()
     return "✅ 任務已在後台啟動！", 200
 
+# 🚬 撿煙頭每日持股檢查：cron-job.org 每個交易日收盤後打這裡 (建議台灣時間 17:00 以後)，結果用 LINE 推播
+#    跟 MACD 的 /run-job 分開，互不影響。?dry=1 只回傳文字不推播 (手動測試用)；?force=1 同一天重跑
+def _netnet_daily(force):
+    try:
+        import netnet_portfolio
+        msg = netnet_portfolio.run_daily(push_fn=lambda t: line_bot_api.broadcast(TextSendMessage(text=t)), force=force)
+        print(f"✅ [NetNet Daily] {msg[:80]}", flush=True)
+    except Exception as e:
+        print(f"❌ [NetNet Daily] 失敗: {e}", flush=True)
+        try:
+            line_bot_api.broadcast(TextSendMessage(text=f"🚬 撿煙頭每日檢查失敗：{str(e)[:200]}"))
+        except Exception:
+            pass
+
+@app.route("/netnet-check", methods=['GET', 'POST'])
+def netnet_check():
+    force = request.args.get("force") == "1"
+    if request.args.get("dry") == "1":
+        import netnet_portfolio
+        return netnet_portfolio.run_daily(dry=True), 200, {"Content-Type": "text/plain; charset=utf-8"}
+    threading.Thread(target=_netnet_daily, args=(force,), daemon=True).start()
+    return "✅ 撿煙頭每日檢查已在後台啟動", 200
+
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     user_msg = event.message.text.strip()
@@ -364,6 +467,19 @@ def handle_message(event):
         report = get_report_by_date(date_key)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"📜 歷史選股查詢結果 ({date_key}):\n\n" + report))
         
+    elif user_msg in ["煙頭", "撿煙頭", "netnet"]:
+        url = request.host_url.replace("http://", "https://") + "netnet"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"🚬 撿煙頭選股名單：\n{url}"))
+
+    elif user_msg.startswith(("煙頭買", "煙頭賣", "煙頭持股")):
+        # 撿煙頭實際持股登記 (要放在單檔查詢前面，不然「煙頭買 4432 15.8」會被當成查股票)
+        try:
+            import netnet_portfolio
+            reply_msg = netnet_portfolio.handle_line_command(user_msg, STOCK_MAP)
+        except Exception as e:
+            reply_msg = f"🚬 撿煙頭持股指令失敗：{str(e)[:200]}"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
     elif re.match(r'^\d{4}$', user_msg) or (len(user_msg) >= 2 and not user_msg.isdigit()):
         reply_msg = query_single_stock(user_msg)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
@@ -374,7 +490,10 @@ def handle_message(event):
             "1. 輸入「選股」：查看今日 Top 200 加分精選強勢股\n"
             "2. 輸入「戰報」或「模擬倉」：查看持倉明細與回測勝率\n"
             "3. 輸入「代號或中文名」(如 2606 或 裕民)：即時解析單檔動態\n"
-            "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄"
+            "4. 輸入「8位西元年日期」(如 20260825)：查詢歷史選股紀錄\n"
+            "5. 輸入「煙頭」：開啟撿煙頭選股網頁\n"
+            "6. 撿煙頭實際持股：「煙頭買 4432 15.8 2000」登記買進 (股數可省略)、"
+            "「煙頭賣 4432 18.5」登記賣出、「煙頭持股」查看"
         )
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=hint))
 
