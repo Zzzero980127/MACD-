@@ -54,6 +54,13 @@ class Params:
     trail_trigger: float = 0.20
     trail_pct: float = 0.10
     ma_n: int = 20
+    stop_loss: float = 0.0      # > 0：還原股價比買進時跌超過這個比例就賣 (例如 0.2 = 跌 20%)
+    # 其他停損 (stop_mode)：atr = 跌破 買進價 − k×ATR；chandelier = 跌破 買進後最高價 − k×ATR；trail = 從買進後最高點回落 k；
+    #   ma = 站上 n 日線後又跌破；prior_low = 跌破買進前 n 天的最低價；time = 持有 n 天還在買進價以下；
+    #   mkt_low = 加權指數跌破買進時近 60 天低點的 (1−k)
+    stop_mode: str = ""
+    stop_k: float = 0.0
+    stop_n: int = 0
 
 
 BUY_FEE, SELL_FEE, TAX_STOCK, TAX_ETF = 0.001425, 0.001425, 0.003, 0.001
@@ -141,7 +148,14 @@ class Data:
 # =============================================================================
 # 模擬
 # =============================================================================
-def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, ladder=None, cap_series=None):
+def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, ladder=None, cap_series=None,
+        fair=None, fair_k=1.0, entry_ok=None, fund_stop=None):
+    """fair：合理價表 (日期 × 代號，原始股價單位)，收盤 ≥ 合理價 × fair_k 就賣 (取代漲回高點)；
+    entry_ok：日期 × 代號 True/False，額外的買進條件 (例如合理價離現價還有 30% 以上)"""
+    return _run(data, p, start, end, gate, only, ladder, cap_series, fair, fair_k, entry_ok, fund_stop)
+
+
+def _run(data, p, start, end, gate, only, ladder, cap_series, fair, fair_k, entry_ok, fund_stop):
     """gate：每天能不能買的 True/False (None = 大盤跌超過 mkt_drop)；only：只買這一檔 (例如 0050)
     ladder：分批，[(大盤跌幅, 最多持有幾檔), ...]，例如 [(0.2, 2), (0.3, 4), (0.4, 5)]"""
     cal = data.cal[(data.cal >= pd.Timestamp(start)) & ((data.cal <= pd.Timestamp(end)) if end else True)]
@@ -215,7 +229,9 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
                     continue
                 cash -= cost
                 pos[code] = {"units": spend / adj.at[d, code], "day": d, "cost": cost, "a0": adj.at[d, code],
-                             "peak": adj.at[d, code], **info}
+                             "peak": adj.at[d, code], "above": False, **info}
+                if p.stop_mode:
+                    _stop_init(data, p, d, code, pos[code])
             pend_buy = []
         if use_etf:
             to_etf(d)
@@ -228,7 +244,11 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
             ps["peak"] = max(ps["peak"], a)
             armed = ps["peak"] >= ps["a0"] * (1 + p.trail_trigger)
             hit = None
-            if p.exit_mode in ("target", "target+trail") and a >= ps["target"]:
+            fv = fair.at[d, code] if fair is not None and code in fair.columns else np.nan
+            if fair is not None:
+                if fv == fv and close.at[d, code] >= fv * fair_k:
+                    hit = "到合理價"
+            elif p.exit_mode in ("target", "target+trail") and a >= ps["target"]:
                 hit = "漲回"
             elif p.exit_mode == "fixed" and a >= ps["a0"] * (1 + p.tp):
                 hit = "停利"
@@ -236,6 +256,12 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
                 hit = "回落停利"
             elif p.exit_mode == "ma" and armed and a < getattr(data, f"_ma{p.ma_n}").at[d, code]:
                 hit = "破均線停利"
+            if not hit and p.stop_loss and a <= ps["a0"] * (1 - p.stop_loss):
+                hit = "停損"
+            if not hit and p.stop_mode:
+                hit = _stop_hit(data, p, d, code, ps, a)
+            if not hit and fund_stop is not None and code in fund_stop.columns and bool(fund_stop.at[d, code])                     and not bool(fund_stop.at[ps["day"], code]):
+                hit = "基本面停損"
             if hit:
                 pend_sell.append((code, hit))
             elif (d - ps["day"]).days >= p.hold_days:
@@ -260,6 +286,8 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
             if d.year in paid.index:
                 ok &= paid.loc[d.year].reindex(ok.index).fillna(False).astype(bool)
             ok &= ~ok.index.str.startswith("0")          # 不買 ETF
+            if entry_ok is not None:
+                ok &= entry_ok.loc[d].reindex(ok.index).fillna(False).astype(bool)
             cand = ok[ok].index.difference(list(pos))
             if len(cand):
                 y = ylds.loc[d, cand].sort_values(ascending=False)
@@ -274,6 +302,50 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
     cv = pd.DataFrame(curve, columns=["date", "equity", "stock", "n"]).set_index("date")
     tr = pd.DataFrame(trades)
     return cv, tr, pos
+
+
+def _atr(data):
+    if not hasattr(data, "_atr14"):
+        data._atr14 = data.adj.diff().abs().rolling(14).mean()     # 只有收盤價，用每日漲跌絕對值平均代替 ATR
+    return data._atr14
+
+
+def _ma(data, n):
+    k = f"_ma{n}"
+    if not hasattr(data, k):
+        setattr(data, k, data.adj.rolling(n).mean())
+    return getattr(data, k)
+
+
+def _stop_init(data, p, d, code, ps):
+    m = p.stop_mode
+    if m == "atr":
+        ps["stop_px"] = ps["a0"] - p.stop_k * _atr(data).at[d, code]
+    elif m == "prior_low":
+        ps["stop_px"] = data.adj[code].loc[:d].tail(p.stop_n).min()
+    elif m == "mkt_low":
+        ps["mkt_stop"] = data.twii.loc[:d].tail(p.stop_n or 60).min() * (1 - p.stop_k)
+
+
+def _stop_hit(data, p, d, code, ps, a):
+    m = p.stop_mode
+    if m in ("atr", "prior_low"):
+        return "停損" if a < ps["stop_px"] else None
+    if m == "chandelier":
+        return "停損" if a < ps["peak"] - p.stop_k * _atr(data).at[d, code] else None
+    if m == "trail":
+        return "停損" if a <= ps["peak"] * (1 - p.stop_k) else None
+    if m == "ma":
+        ma = _ma(data, p.stop_n).at[d, code]
+        if a > ma:
+            ps["above"] = True
+            return None
+        return "停損" if ps["above"] else None
+    if m == "time":
+        return "停損" if (d - ps["day"]).days >= p.stop_n and a < ps["a0"] else None
+    if m == "mkt_low":
+        return "停損" if data.twii.at[d] < ps["mkt_stop"] else None
+    return None
 
 
 def stats(cv, tr, bench=None):

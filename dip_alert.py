@@ -18,6 +18,9 @@
 加碼 (回測 2005–2026 比過，見 dip_backtest/exit_sizing.py)：進入錯殺區先試單最多 2 檔，
     這一波加權指數第一次出現 MACD 金叉 (DIF 由下往上穿過 DEA) 後補到 5 檔；每檔用閒錢的 1/5
 賣出 (登記的持股)：漲回買進時一年高點的 9 成，或持有滿 2 年
+停損 (登記的持股)：加權指數跌破「買進時近 60 天最低點」再 5% → 全部賣 (這一波還沒結束的話，之後照名單重新買)
+    (回測比了 20 種常見停損，見 dip_backtest/stop_methods.py：固定 %、ATR、吊燈、移動停損、均線、前低、時間停損
+     都比不停損差或差不多；只有「大盤再破底」明顯較好，2005 起 9.6 → 14.7 倍、2015 起 5.8 → 8.5 倍，換 20/60/120 天、0～10% 都一樣較好)
     (回測：固定 +30%/+50% 停利、賺了以後回落 10～15% 賣、跌破 5/20 日線賣都比較差，會把大漲的股票太早賣掉；
      最多抱 2 年比 1 年好)
 
@@ -39,6 +42,7 @@ STOCK_DROP, MIN_YIELD = 0.30, 0.05
 PROBE, FULL = 2, 5                # 試單檔數、MACD 金叉後最多檔數
 SLOTS = 5
 TARGET, HOLD_DAYS = 0.90, 730
+MKT_STOP_DAYS, MKT_STOP_PCT = 60, 0.05
 SHOW_N = 10
 LINE_MAX_CHARS = 4800
 H = {"User-Agent": "Mozilla/5.0"}
@@ -254,21 +258,23 @@ class Store:
         self.qc = qc
         qc._exec("""CREATE TABLE IF NOT EXISTS dip_positions (
                         code TEXT NOT NULL, buy_date TEXT NOT NULL, name TEXT, buy_price DOUBLE PRECISION,
-                        shares DOUBLE PRECISION, target DOUBLE PRECISION, status TEXT NOT NULL,
+                        shares DOUBLE PRECISION, target DOUBLE PRECISION, mkt_stop DOUBLE PRECISION, status TEXT NOT NULL,
                         sell_date TEXT, sell_price DOUBLE PRECISION, warned INTEGER NOT NULL,
                         PRIMARY KEY (code, buy_date))""")
         qc._exec("CREATE TABLE IF NOT EXISTS dip_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
-    COLS = ["code", "buy_date", "name", "buy_price", "shares", "target", "status", "sell_date", "sell_price", "warned"]
+    COLS = ["code", "buy_date", "name", "buy_price", "shares", "target", "mkt_stop", "status", "sell_date", "sell_price", "warned"]
 
     def positions(self):
         rows = self.qc._exec(f"SELECT {', '.join(self.COLS)} FROM dip_positions WHERE status = 'open' ORDER BY buy_date, code",
                              fetch=True)
         return [dict(zip(self.COLS, r)) for r in rows]
 
-    def add(self, code, name, day, price, shares, target):
-        self.qc._exec("""INSERT INTO dip_positions (code, buy_date, name, buy_price, shares, target, status, warned)
-                         VALUES (%s, %s, %s, %s, %s, %s, 'open', 0)""", (code, str(day), name, price, shares, target))
+    def add(self, code, name, day, price, shares, target, mkt_stop=None):
+        # 同一天賣掉又買回：舊的那筆已平倉紀錄讓位 (主鍵是代號＋買進日)
+        self.qc._exec("DELETE FROM dip_positions WHERE code = %s AND buy_date = %s AND status = 'closed'", (code, str(day)))
+        self.qc._exec("""INSERT INTO dip_positions (code, buy_date, name, buy_price, shares, target, mkt_stop, status, warned)
+                         VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', 0)""", (code, str(day), name, price, shares, target, mkt_stop))
 
     def close(self, p, day, price):
         self.qc._exec("UPDATE dip_positions SET status = 'closed', sell_date = %s, sell_price = %s WHERE code = %s AND buy_date = %s",
@@ -294,8 +300,8 @@ def open_store():
 # =============================================================================
 # 每日檢查
 # =============================================================================
-def check_positions(store, today, spark_fn=yahoo_spark, quality=None):
-    """登記的持股：漲回目標價或滿 2 年 → 提醒賣 (每檔只提醒一次)"""
+def check_positions(store, today, spark_fn=yahoo_spark, quality=None, m=None):
+    """登記的持股：漲回目標價、滿 2 年、大盤再破底 → 提醒賣 (每檔只提醒一次)"""
     ps = store.positions()
     if not ps:
         return []
@@ -312,6 +318,8 @@ def check_positions(store, today, spark_fn=yahoo_spark, quality=None):
         why = None
         if p["target"] and price >= p["target"]:
             why = f"漲回目標價 {p['target']:.2f}"
+        elif m and p.get("mkt_stop") and m["close"] < p["mkt_stop"]:
+            why = f"停損：加權 {m['close']:,.0f} 跌破停損線 {p['mkt_stop']:,.0f}"
         elif days >= HOLD_DAYS:
             why = f"持有滿 {days} 天"
         ret = (price / p["buy_price"] - 1) * 100
@@ -340,7 +348,7 @@ def run_daily(push_fn=None, today=None, force=False, dry=False, idx_fn=yahoo_ind
         if m["day"] != today and not dry:
             return f"{today} 休市或收盤資料還沒出來 (最新是 {m['day']})"
         quality = load_quality()
-        parts = check_positions(store, today, spark_fn, quality)
+        parts = check_positions(store, today, spark_fn, quality, m)
         st = store.kv_get("state")
         first = st is None
         if first:
@@ -404,17 +412,17 @@ LINE_HELP = ("📉 錯殺股指令：\n"
              "錯殺持股：看登記的持股與目標價")
 
 
-def handle_line_command(text, names=None, spark_fn=yahoo_spark):
+def handle_line_command(text, names=None, spark_fn=yahoo_spark, idx_fn=yahoo_index):
     store = open_store()
     if not store:
         return "⚠️ 資料庫連不上，沒辦法登記"
     try:
-        return _line_command(store, text.strip(), names or {}, spark_fn)
+        return _line_command(store, text.strip(), names or {}, spark_fn, idx_fn)
     finally:
         store.qc.conn.close()
 
 
-def _line_command(store, text, names, spark_fn):
+def _line_command(store, text, names, spark_fn, idx_fn=yahoo_index):
     today = tw_today()
     if text.startswith("錯殺持股"):
         ps = store.positions()
@@ -424,6 +432,7 @@ def _line_command(store, text, names, spark_fn):
             f"・{p['code']} {p['name'] or ''} {p['buy_date']} 買 {p['buy_price']:g}"
             + (f" ×{p['shares']:.0f}股" if p["shares"] else "")
             + (f"｜目標 {p['target']:.2f}" if p["target"] else "")
+            + (f"｜大盤停損 {p['mkt_stop']:,.0f}" if p.get("mkt_stop") else "")
             + f"｜滿兩年 {datetime.date.fromisoformat(p['buy_date']) + datetime.timedelta(days=HOLD_DAYS)}" for p in ps)
     hit = _BUY.match(text)
     if hit:
@@ -439,9 +448,15 @@ def _line_command(store, text, names, spark_fn):
         s = next((data[x] for x in syms if data.get(x)), None)
         target = max(c for _, c in s[-250:]) * TARGET if s else None
         name = names.get(code) or q.get("name")
-        store.add(code, name, today, price, float(shares) if shares else None, target)
+        try:
+            closes = [c for _, c in idx_fn()]
+            mkt_stop = min(closes[-MKT_STOP_DAYS:]) * (1 - MKT_STOP_PCT)
+        except Exception:
+            mkt_stop = None
+        store.add(code, name, today, price, float(shares) if shares else None, target, mkt_stop)
         return (f"✅ 已登記：{code} {name or ''} {price:g} 元" + (f" ×{shares} 股" if shares else "")
                 + (f"\n目標價 {target:.2f}（一年高點的 9 成，+{(target / price - 1) * 100:.0f}%）" if target else "")
+                + (f"\n停損：加權指數收盤跌破 {mkt_stop:,.0f}（近 {MKT_STOP_DAYS} 天最低點再跌 {MKT_STOP_PCT:.0%}）" if mkt_stop else "")
                 + f"\n漲到目標價或 {today + datetime.timedelta(days=HOLD_DAYS)} 滿兩年，收盤後會在 LINE 提醒你賣")
     hit = _SELL.match(text)
     if hit:
@@ -507,9 +522,10 @@ def selftest():
     assert "已經檢查過" in msg, msg
 
     store = open_store()
-    r = _line_command(store, "錯殺買 1111 30 5", {}, sp)
+    r = _line_command(store, "錯殺買 1111 30 5", {}, sp, lambda: idx_series(-0.08))
     assert "已登記" in r and "目標價 54.00" in r, r
-    assert "已經登記過" in _line_command(store, "錯殺買 1111 31", {}, sp)
+    assert "已經登記過" in _line_command(store, "錯殺買 1111 31", {}, sp, lambda: idx_series(-0.08))
+    assert "停損：加權指數收盤跌破 87" in r, r
     assert "1111 好股" in _line_command(store, "錯殺持股", {}, sp)
     spark["1111.TW"] = hist(55.0)
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.08), scan_fn=sc, spark_fn=sp)
@@ -517,6 +533,11 @@ def selftest():
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.08), scan_fn=sc, spark_fn=sp)
     assert "該賣" not in msg, msg                                  # 只提醒一次
     assert "+83.3%" in _line_command(store, "錯殺賣 1111 55", {}, sp)
+    _line_command(store, "錯殺買 1111 30 5", {}, sp, lambda: idx_series(-0.08))
+    spark["1111.TW"] = hist(30.0)
+    msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.20), scan_fn=sc, spark_fn=sp)
+    assert "該賣：1111" in msg and "停損" in msg, msg
+    _line_command(store, "錯殺賣 1111 25", {}, sp)
     assert _line_command(store, "錯殺買錯誤", {}, sp) == LINE_HELP
     msg = run_daily(today=today, force=True, dry=True, idx_fn=lambda: idx_series(-0.25), scan_fn=sc, spark_fn=sp)
     assert "試跑" in msg and "1111" not in msg or True
