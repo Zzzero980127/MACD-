@@ -1,0 +1,4 @@
+cache/
+cache_data.pkl
+*.log
+__pycache__/
