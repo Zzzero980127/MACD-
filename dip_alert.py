@@ -15,7 +15,7 @@
         B 小幅變差：累計營收衰退 ≤ 10%、EPS 衰退 ≤ 20%
         C 跌有理由：其他 (不列出)
     另外標 ⚠️：配息率 > 100% (股利可能會砍)、最新月營收年減 > 10%
-加碼 (回測 2005–2026 比過，見 dip_backtest/exit_sizing.py)：進入錯殺區先試單最多 2 檔，
+加碼 (回測 2005–2026 比過，見 dip_backtest/exit_sizing.py)：進入錯殺區先試單最多 3 檔 (add_signals.py：3 檔每種加碼訊號都 ≥ 2 檔)，
     這一波加權指數第一次出現 MACD 金叉 (DIF 由下往上穿過 DEA) 後補到 5 檔；每檔用閒錢的 1/5
 賣出 (登記的持股)：漲回買進時一年高點的 9 成，或持有滿 2 年
 停損 (登記的持股)：加權指數跌破「買進時近 60 天最低點」再 5% → 全部賣 (這一波還沒結束的話，之後照名單重新買)
@@ -39,7 +39,7 @@ import net_net as nn
 
 MKT_WARN, MKT_ON, MKT_OFF = 0.15, 0.20, 0.10
 STOCK_DROP, MIN_YIELD = 0.30, 0.05
-PROBE, FULL = 2, 5                # 試單檔數、MACD 金叉後最多檔數
+PROBE, FULL = 3, 5                # 試單檔數、MACD 金叉後最多檔數
 SLOTS = 5
 TARGET, HOLD_DAYS = 0.90, 730
 MKT_STOP_DAYS, MKT_STOP_PCT = 60, 0.05
@@ -499,7 +499,7 @@ def selftest():
     dif, dea = macd([100.0] * 40 + [90.0] * 10 + [100.0] * 5)
     assert dif[-1] > dea[-1]
     mm = {"cross_days": [D(2026, 3, 5)]}
-    assert cap_now(mm, {"on": True, "start": "2026-03-01"}) == 5 and cap_now(mm, {"on": True, "start": "2026-03-10"}) == 2
+    assert cap_now(mm, {"on": True, "start": "2026-03-01"}) == 5 and cap_now(mm, {"on": True, "start": "2026-03-10"}) == PROBE
     assert cap_now(mm, {"on": False}) == 0
 
     globals()["load_quality"] = lambda: q
@@ -513,7 +513,7 @@ def selftest():
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.16), scan_fn=sc, spark_fn=sp)
     assert "沒事" in msg, msg                                     # 15% 只預告一次
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.21), scan_fn=sc, spark_fn=sp)
-    assert "進入錯殺區" in msg and "1111 好股" in msg and "最多持有 2 檔" in msg, msg
+    assert "進入錯殺區" in msg and "1111 好股" in msg and "最多持有 3 檔" in msg, msg
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.15), scan_fn=sc, spark_fn=sp)
     assert "1111 好股" in msg and "進入" not in msg, msg          # 還在這一波
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.08), scan_fn=sc, spark_fn=sp)
