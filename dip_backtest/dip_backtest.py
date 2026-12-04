@@ -134,7 +134,9 @@ class Data:
 # =============================================================================
 # 模擬
 # =============================================================================
-def run(data, p: Params, start, end=None, keep_log=False):
+def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, ladder=None):
+    """gate：每天能不能買的 True/False (None = 大盤跌超過 mkt_drop)；only：只買這一檔 (例如 0050)
+    ladder：分批，[(大盤跌幅, 最多持有幾檔), ...]，例如 [(0.2, 2), (0.3, 4), (0.4, 5)]"""
     cal = data.cal[(data.cal >= pd.Timestamp(start)) & ((data.cal <= pd.Timestamp(end)) if end else True)]
     paid = data.paid_years_ok(p.div_years)
     ylds = data.div_med / data.close
@@ -221,8 +223,14 @@ def run(data, p: Params, start, end=None, keep_log=False):
                 pend_sell.append((code, "資料結束"))
         # ---- 收盤後檢查：要買的 ----
         mdd = data.mkt_dd.at[d]
-        free = p.slots - len(pos)
-        if mdd <= -p.mkt_drop and free > 0:
+        cap = p.slots if ladder is None else max([n for t, n in ladder if mdd <= -t] or [0])
+        free = min(cap, p.slots) - len(pos)
+        open_ = bool(gate.get(d, False)) if gate is not None else mdd <= -p.mkt_drop
+        if open_ and free > 0 and only:
+            if only not in pos and traded.at[d, only]:
+                pend_buy.append((only, {"target": data.hi.at[d, only] * p.target, "buy_dd": data.dd.at[d, only],
+                                        "mkt_dd": mdd, "yield": 0.0}))
+        elif open_ and free > 0:
             row_dd = data.dd.loc[d]
             ok = (row_dd <= -p.stock_drop) & (row_dd < mdd) & (ylds.loc[d] >= p.min_yield) \
                 & (data.turnover.loc[d] >= p.min_turnover) & traded.loc[d]
