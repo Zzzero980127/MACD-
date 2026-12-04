@@ -1,7 +1,7 @@
 # 專案說明（給 Claude Code 讀的轉接檔）
 
 使用者自己的台股選股專案，一律用繁體中文溝通。使用者會寫程式，但不是專業工程師，說明要白話。
-內含兩套**互相獨立**的策略，改其中一套時不要動到另一套。
+內含三套**互相獨立**的策略，改其中一套時不要動到另一套。
 
 ## 部署與工作流程
 - 主機：Render（Flask，`app.py` 是進入點）。推到 `main` 會自動重新部署，**正在運作的 LINE Bot 會直接受影響**。
@@ -61,6 +61,17 @@
   - 資料表：`netnet_positions`（book, code, buy_date 為主鍵）、`netnet_kv`（記 last_run，同一天重打不會重推）。不碰 MACD 的表
   - 參數：`?force=1` 同一天再跑一次；`?dry=1` 試跑，網頁直接顯示訊息，不推播、資料庫的變動最後全部取消（`QuarterCache.dry` 不 commit 再 rollback）
 - 測試：`python netnet_portfolio.py --selftest`（SQLite 假資料）；`python net_net.py --selftest`（離線假資料）；`python net_net.py`（真實資料，輸出 CSV）；欄位對不上時用 `--debug-fields`
+
+## 策略三：錯殺股（大跌撿好股，2026-12 新增）
+- 用途（使用者確認）：0050 平常不動，另外一筆閒錢**只在大跌時**買被錯殺的好股票，賺一個波段
+- 回測在 `dip_backtest/`（Yahoo 日線，不用 FinMind；`cache/`、`cache_fund/`、`cache_data.pkl` 不進 git）：`fetch_yahoo.py` 抓資料 → `run_experiments.py`（參數、前後段、2008 壓力測試、1,500 元小額）、`entry_timing.py`（進場時機比較）、`ladder_test.py`（分批）、`now_screen.py` + `misprice_check.py`（現在的名單加營收／EPS 分級）
+  - 結論（2026-12-04）：每筆平均約 +38%～+55%，但大跌一年只有約 3 成時間，平常放現金的話輸 0050。等止跌訊號（站回均線、底部墊高、RSI）沒有比跌到 20% 就分批買好，2008 年每個訊號都失靈；用跌幅分批（20%→3 檔、25%→4、30%→5）最差一筆從 −58% 變 −41%
+- 每日提醒 `dip_alert.py`，`app.py` 的 `/dip-check` 觸發（cron-job.org 每個交易日 17:00 以後，使用者要自己新增；`?dry=1` 試跑、`?force=1` 重跑），LINE broadcast
+  - 平常不推；大盤離一年高點跌 15% 預告一次；跌超過 20% 進入錯殺區，每個交易日推名單，回到 10% 以內結束。第一次執行從過去一年指數重建狀態
+  - 名單：好公司名單 `dip_quality.json`（前 5 個完整年度每年配現金、日均成交 ≥ 1,000 萬；**每年在自己電腦跑 `dip_backtest/build_quality.py` 重產**，換年沒更新會在推播裡提醒）＋股價離一年高點 ≥ 30% 且跌得比大盤多＋前 3 年股利中位數殖利率 ≥ 5%；再用證交所／櫃買 OpenAPI 的月營收、當季 EPS 分 A（沒變差）／B（小幅變差）／C（不列），標 ⚠️ 配息率 > 100%、當月營收年減 > 10%。營收／EPS 這層回測沒驗證過
+  - LINE：「錯殺」看現在名單（背景算完用 push 傳給本人）；「錯殺買 代號 價格 [股數]」登記（目標價 = 當時一年高點 × 0.9）、「錯殺賣 代號 [價格]」、「錯殺持股」；漲到目標價或滿 1 年提醒賣（每檔一次）
+  - 資料表：`dip_positions`、`dip_kv`（借用 `net_net.QuarterCache` 的連線），不碰 MACD、撿煙頭的表
+  - 測試：`python dip_alert.py --selftest`；`python dip_alert.py` 印出現在名單（真實資料）
 
 ## 撿煙頭待辦（依優先順序）
 1. ~~用真實資料確認上櫃財報（bs_O）有抓到、網頁沒有黃色警告~~（2026-12-03 完成：bs_O 893 筆，無警告）
