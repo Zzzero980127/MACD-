@@ -47,6 +47,13 @@ class Params:
     capital: float = 1_000_000
     min_fee: float = 0.0        # 最低手續費 (元)
     int_shares: bool = False    # 用整數股 (零股) 買
+    # 停利方式：target = 漲回一年高點 × target；fixed = 賺 tp 就賣；trail = 賺到 trail_trigger 後，從最高點回落 trail_pct 賣；
+    #          ma = 賺到 trail_trigger 後跌破 ma_n 日線賣；target+trail = target 或 trail 先到先賣 (都另外有 hold_days 時間到)
+    exit_mode: str = "target"
+    tp: float = 0.30
+    trail_trigger: float = 0.20
+    trail_pct: float = 0.10
+    ma_n: int = 20
 
 
 BUY_FEE, SELL_FEE, TAX_STOCK, TAX_ETF = 0.001425, 0.001425, 0.003, 0.001
@@ -134,7 +141,7 @@ class Data:
 # =============================================================================
 # 模擬
 # =============================================================================
-def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, ladder=None):
+def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, ladder=None, cap_series=None):
     """gate：每天能不能買的 True/False (None = 大盤跌超過 mkt_drop)；only：只買這一檔 (例如 0050)
     ladder：分批，[(大盤跌幅, 最多持有幾檔), ...]，例如 [(0.2, 2), (0.3, 4), (0.4, 5)]"""
     cal = data.cal[(data.cal >= pd.Timestamp(start)) & ((data.cal <= pd.Timestamp(end)) if end else True)]
@@ -207,16 +214,30 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
                 if cost > cash + 1e-6:
                     continue
                 cash -= cost
-                pos[code] = {"units": spend / adj.at[d, code], "day": d, "cost": cost, **info}
+                pos[code] = {"units": spend / adj.at[d, code], "day": d, "cost": cost, "a0": adj.at[d, code],
+                             "peak": adj.at[d, code], **info}
             pend_buy = []
         if use_etf:
             to_etf(d)
 
         # ---- 收盤後檢查：要賣的 ----
+        if p.exit_mode == "ma" and not hasattr(data, f"_ma{p.ma_n}"):
+            setattr(data, f"_ma{p.ma_n}", adj.rolling(p.ma_n).mean())
         for code, ps in pos.items():
             a = adj.at[d, code]
-            if a >= ps["target"]:
-                pend_sell.append((code, "漲回"))
+            ps["peak"] = max(ps["peak"], a)
+            armed = ps["peak"] >= ps["a0"] * (1 + p.trail_trigger)
+            hit = None
+            if p.exit_mode in ("target", "target+trail") and a >= ps["target"]:
+                hit = "漲回"
+            elif p.exit_mode == "fixed" and a >= ps["a0"] * (1 + p.tp):
+                hit = "停利"
+            elif p.exit_mode in ("trail", "target+trail") and armed and a <= ps["peak"] * (1 - p.trail_pct):
+                hit = "回落停利"
+            elif p.exit_mode == "ma" and armed and a < getattr(data, f"_ma{p.ma_n}").at[d, code]:
+                hit = "破均線停利"
+            if hit:
+                pend_sell.append((code, hit))
             elif (d - ps["day"]).days >= p.hold_days:
                 pend_sell.append((code, "時間到"))
             elif not data.listed.at[d, code] or (i + 1 < len(cal) and not data.listed.at[cal[i + 1], code]):
@@ -224,6 +245,8 @@ def run(data, p: Params, start, end=None, keep_log=False, gate=None, only=None, 
         # ---- 收盤後檢查：要買的 ----
         mdd = data.mkt_dd.at[d]
         cap = p.slots if ladder is None else max([n for t, n in ladder if mdd <= -t] or [0])
+        if cap_series is not None:
+            cap = int(cap_series.get(d, 0))
         free = min(cap, p.slots) - len(pos)
         open_ = bool(gate.get(d, False)) if gate is not None else mdd <= -p.mkt_drop
         if open_ and free > 0 and only:

@@ -15,8 +15,11 @@
         B 小幅變差：累計營收衰退 ≤ 10%、EPS 衰退 ≤ 20%
         C 跌有理由：其他 (不列出)
     另外標 ⚠️：配息率 > 100% (股利可能會砍)、最新月營收年減 > 10%
-分批 (不猜底)：大盤跌 20% 最多持有 3 檔、25% 4 檔、30% 5 檔；每檔用閒錢的 1/5
-賣出 (登記的持股)：漲回買進時一年高點的 9 成，或持有滿 1 年
+加碼 (回測 2005–2026 比過，見 dip_backtest/exit_sizing.py)：進入錯殺區先試單最多 2 檔，
+    這一波加權指數第一次出現 MACD 金叉 (DIF 由下往上穿過 DEA) 後補到 5 檔；每檔用閒錢的 1/5
+賣出 (登記的持股)：漲回買進時一年高點的 9 成，或持有滿 2 年
+    (回測：固定 +30%/+50% 停利、賺了以後回落 10～15% 賣、跌破 5/20 日線賣都比較差，會把大漲的股票太早賣掉；
+     最多抱 2 年比 1 年好)
 
 資料：Yahoo Finance (加權指數、個股一年收盤)、證交所／櫃買 OpenAPI (月營收、當季 EPS)，都不用 FinMind 額度。
 cron：/dip-check 每個交易日台灣時間 17:00 以後打一次 (?dry=1 試跑不推播，?force=1 同一天重跑)
@@ -33,9 +36,9 @@ import net_net as nn
 
 MKT_WARN, MKT_ON, MKT_OFF = 0.15, 0.20, 0.10
 STOCK_DROP, MIN_YIELD = 0.30, 0.05
-LADDER = [(0.20, 3), (0.25, 4), (0.30, 5)]
+PROBE, FULL = 2, 5                # 試單檔數、MACD 金叉後最多檔數
 SLOTS = 5
-TARGET, HOLD_DAYS = 0.90, 365
+TARGET, HOLD_DAYS = 0.90, 730
 SHOW_N = 10
 LINE_MAX_CHARS = 4800
 H = {"User-Agent": "Mozilla/5.0"}
@@ -125,29 +128,51 @@ def market_state(idx):
     hi = max(closes[-250:])
     low = min(closes[-60:])
     ma20 = sum(closes[-20:]) / min(20, len(closes))
-    return {"day": last_day, "close": last, "dd": last / hi - 1, "hi": hi, "low60": low, "ma20": ma20}
+    dif, dea = macd(closes)
+    cross = [idx[i][0] for i in range(1, len(idx)) if dif[i] > dea[i] and dif[i - 1] <= dea[i - 1]]
+    return {"day": last_day, "close": last, "dd": last / hi - 1, "hi": hi, "low60": low, "ma20": ma20,
+            "macd_bull": dif[-1] > dea[-1], "cross_days": cross}
+
+
+def macd(closes, fast=12, slow=26, sig=9):
+    def ema(xs, n):
+        k, out = 2 / (n + 1), []
+        for x in xs:
+            out.append(x if not out else out[-1] + k * (x - out[-1]))
+        return out
+    dif = [a - b for a, b in zip(ema(closes, fast), ema(closes, slow))]
+    return dif, ema(dif, sig)
 
 
 def episode_from_history(idx):
     """第一次執行 (資料庫還沒有狀態) 時，用過去一年指數重建：現在是不是在錯殺區、15% 預告推過了沒"""
     on = warned = False
+    start = None
     closes = []
-    for _, c in idx:
+    for d, c in idx:
         closes.append(c)
         dd = c / max(closes[-250:]) - 1
         if on and dd > -MKT_OFF:
             on = warned = False
         elif not on and dd <= -MKT_ON:
             on = warned = True
+            start = str(d)
         elif not on and dd <= -MKT_WARN:
             warned = True
         elif not on and dd > -MKT_OFF:
             warned = False
-    return {"on": on, "warned": warned}
+    return {"on": on, "warned": warned, "start": start if on else None}
 
 
-def ladder_cap(dd):
-    return max([n for t, n in LADDER if dd <= -t] or [0])
+def macd_since(m, start):
+    """這一波 (start 之後) 有沒有出現過 MACD 金叉"""
+    return bool(start) and any(str(d) >= start for d in m["cross_days"])
+
+
+def cap_now(m, st):
+    if not st.get("on"):
+        return 0
+    return FULL if macd_since(m, st.get("start")) else PROBE
 
 
 def scan(quality, mkt_dd, spark=None, fund=None):
@@ -210,11 +235,15 @@ def fmt_list(rows, stat, n=SHOW_N):
     return "\n".join(out)
 
 
-def fmt_market(m):
-    cap = ladder_cap(m["dd"])
-    return (f"加權 {m['close']:,.0f}｜離一年高點 {m['dd'] * 100:.1f}%｜20 日線 {m['ma20']:,.0f}"
-            f"（{'站上' if m['close'] > m['ma20'] else '跌破'}）\n"
-            + (f"分批：現在最多持有 {cap} 檔（每檔用閒錢 1/{SLOTS}）" if cap else "分批：大盤跌不到 20%，先不加碼"))
+def fmt_market(m, st):
+    cap = cap_now(m, st)
+    head = (f"加權 {m['close']:,.0f}｜離一年高點 {m['dd'] * 100:.1f}%｜20 日線 {m['ma20']:,.0f}"
+            f"（{'站上' if m['close'] > m['ma20'] else '跌破'}）｜MACD {'多' if m['macd_bull'] else '空'}")
+    if not cap:
+        return head + "\n加碼：不在錯殺區，先不買"
+    if cap == PROBE:
+        return head + f"\n加碼：試單階段，最多持有 {PROBE} 檔（每檔用閒錢 1/{SLOTS}），等大盤 MACD 金叉再補到 {FULL} 檔"
+    return head + f"\n加碼：這一波大盤 MACD 已金叉，可以補到 {FULL} 檔（每檔用閒錢 1/{SLOTS}）"
 
 
 # =============================================================================
@@ -266,7 +295,7 @@ def open_store():
 # 每日檢查
 # =============================================================================
 def check_positions(store, today, spark_fn=yahoo_spark, quality=None):
-    """登記的持股：漲回目標價或滿 1 年 → 提醒賣 (每檔只提醒一次)"""
+    """登記的持股：漲回目標價或滿 2 年 → 提醒賣 (每檔只提醒一次)"""
     ps = store.positions()
     if not ps:
         return []
@@ -318,16 +347,20 @@ def run_daily(push_fn=None, today=None, force=False, dry=False, idx_fn=yahoo_ind
             st = episode_from_history(idx[:-1])
         dd = m["dd"]
         if st["on"] and dd > -MKT_OFF:
-            st = {"on": False, "warned": False}
+            st = {"on": False, "warned": False, "start": None}
             parts.append(f"✅ 大盤回到離高點 {dd * 100:.1f}%，這一波錯殺區結束，之後平常日不推名單")
         elif not st["on"] and dd <= -MKT_ON:
-            st = {"on": True, "warned": True}
-            parts.append("🚨 大盤離一年高點跌超過 20%，進入錯殺區（這一波每個交易日收盤後推名單）")
+            st = {"on": True, "warned": True, "start": str(m["day"])}
+            parts.append(f"🚨 大盤離一年高點跌超過 20%，進入錯殺區（這一波每個交易日收盤後推名單）。先試單最多 {PROBE} 檔")
         elif not st["on"] and not st["warned"] and dd <= -MKT_WARN:
             st["warned"] = True
             parts.append("👀 大盤離一年高點跌超過 15%，再跌到 20% 會開始推錯殺名單")
         elif not st["on"] and st["warned"] and dd > -MKT_OFF:
             st["warned"] = False
+        if st["on"] and macd_since(m, st.get("start")) and not st.get("macd_told"):
+            st["macd_told"] = True
+            if not first:
+                parts.append(f"🟢 大盤 MACD 金叉，可以把錯殺股補到 {FULL} 檔")
         if first and st["on"]:
             parts.append("ℹ️ 第一次執行：這一波大盤之前已經跌超過 20%，還沒回到 10% 以內，所以算在錯殺區")
         if st["on"] or (dry and dd <= -MKT_WARN):
@@ -338,8 +371,8 @@ def run_daily(push_fn=None, today=None, force=False, dry=False, idx_fn=yahoo_ind
         store.kv_set("state", st)
         store.kv_set("last_run", str(today))
         if not parts:
-            return f"{today} 沒事 ({fmt_market(m).splitlines()[0]})，沒有推播"
-        msg = (f"📉 錯殺股提醒 {today}\n{fmt_market(m)}\n\n" + "\n\n".join(parts)
+            return f"{today} 沒事 ({fmt_market(m, st).splitlines()[0]})，沒有推播"
+        msg = (f"📉 錯殺股提醒 {today}\n{fmt_market(m, st)}\n\n" + "\n\n".join(parts)
                + "\n\n（規則篩選結果，不是投資建議）")[:LINE_MAX_CHARS]
         if push_fn:
             push_fn(msg)
@@ -352,9 +385,10 @@ def run_daily(push_fn=None, today=None, force=False, dry=False, idx_fn=yahoo_ind
 
 def now_report():
     """LINE「錯殺」：不管大盤跌多少，照規則列現在的名單"""
-    m = market_state(yahoo_index())
+    idx = yahoo_index()
+    m = market_state(idx)
     rows, stat = scan(load_quality(), m["dd"])
-    return (f"📉 錯殺股名單（{m['day']} 收盤）\n{fmt_market(m)}\n\n{fmt_list(rows, stat)}\n\n"
+    return (f"📉 錯殺股名單（{m['day']} 收盤）\n{fmt_market(m, episode_from_history(idx))}\n\n{fmt_list(rows, stat)}\n\n"
             "A＝營收、獲利沒變差；B＝小幅變差；⚠️ 要先看財報\n（規則篩選結果，不是投資建議）")[:LINE_MAX_CHARS]
 
 
@@ -390,7 +424,7 @@ def _line_command(store, text, names, spark_fn):
             f"・{p['code']} {p['name'] or ''} {p['buy_date']} 買 {p['buy_price']:g}"
             + (f" ×{p['shares']:.0f}股" if p["shares"] else "")
             + (f"｜目標 {p['target']:.2f}" if p["target"] else "")
-            + f"｜滿一年 {datetime.date.fromisoformat(p['buy_date']) + datetime.timedelta(days=HOLD_DAYS)}" for p in ps)
+            + f"｜滿兩年 {datetime.date.fromisoformat(p['buy_date']) + datetime.timedelta(days=HOLD_DAYS)}" for p in ps)
     hit = _BUY.match(text)
     if hit:
         code, price, shares = hit.group(1), float(hit.group(2)), hit.group(3)
@@ -408,7 +442,7 @@ def _line_command(store, text, names, spark_fn):
         store.add(code, name, today, price, float(shares) if shares else None, target)
         return (f"✅ 已登記：{code} {name or ''} {price:g} 元" + (f" ×{shares} 股" if shares else "")
                 + (f"\n目標價 {target:.2f}（一年高點的 9 成，+{(target / price - 1) * 100:.0f}%）" if target else "")
-                + f"\n漲到目標價或 {today + datetime.timedelta(days=HOLD_DAYS)} 滿一年，收盤後會在 LINE 提醒你賣")
+                + f"\n漲到目標價或 {today + datetime.timedelta(days=HOLD_DAYS)} 滿兩年，收盤後會在 LINE 提醒你賣")
     hit = _SELL.match(text)
     if hit:
         code, price = hit.group(1), hit.group(2)
@@ -447,7 +481,11 @@ def selftest():
     rows, stat = scan(q, -0.22, spark, fund)
     assert [r["code"] for r in rows] == ["1111"] and rows[0]["tier"] == "A" and stat["rule"] == 2, (rows, stat)
     assert "1111 好股" in fmt_list(rows, stat)
-    assert ladder_cap(-0.19) == 0 and ladder_cap(-0.22) == 3 and ladder_cap(-0.27) == 4 and ladder_cap(-0.35) == 5
+    dif, dea = macd([100.0] * 40 + [90.0] * 10 + [100.0] * 5)
+    assert dif[-1] > dea[-1]
+    mm = {"cross_days": [D(2026, 3, 5)]}
+    assert cap_now(mm, {"on": True, "start": "2026-03-01"}) == 5 and cap_now(mm, {"on": True, "start": "2026-03-10"}) == 2
+    assert cap_now(mm, {"on": False}) == 0
 
     globals()["load_quality"] = lambda: q
     sc = lambda qq, dd: scan(qq, dd, spark, fund)
@@ -460,7 +498,7 @@ def selftest():
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.16), scan_fn=sc, spark_fn=sp)
     assert "沒事" in msg, msg                                     # 15% 只預告一次
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.21), scan_fn=sc, spark_fn=sp)
-    assert "進入錯殺區" in msg and "1111 好股" in msg and "最多持有 3 檔" in msg, msg
+    assert "進入錯殺區" in msg and "1111 好股" in msg and "最多持有 2 檔" in msg, msg
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.15), scan_fn=sc, spark_fn=sp)
     assert "1111 好股" in msg and "進入" not in msg, msg          # 還在這一波
     msg = run_daily(today=today, force=True, idx_fn=lambda: idx_series(-0.08), scan_fn=sc, spark_fn=sp)
