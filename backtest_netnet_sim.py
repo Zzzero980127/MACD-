@@ -181,6 +181,16 @@ def div_factor(code, day, since):
         rows = nn._finmind("TaiwanStockDividendResult", code, since.isoformat())
         _DIV[code] = {r["date"]: (r["before_price"] / r["after_price"], r.get("stock_and_cache_dividend"))
                       for r in rows if r.get("after_price")}
+        # 股票分割 (例如 0050 2025-06-18 一拆四) 與減資：恢復交易那天股數乘上 前價/後價 (減資退的現金等於再投入同一檔)
+        for r in nn._finmind("TaiwanStockSplitPrice", code, since.isoformat()):
+            if r.get("before_price") and r.get("after_price"):
+                f0, w0 = _DIV[code].get(r["date"], (1.0, None))
+                _DIV[code][r["date"]] = (f0 * r["before_price"] / r["after_price"], f"{w0 or ''}分割")
+        for r in nn._finmind("TaiwanStockCapitalReductionReferencePrice", code, since.isoformat()):
+            b, a = r.get("ClosingPriceonTheLastTradingDay"), r.get("PostReductionReferencePrice")
+            if b and a and b > 0 and a > 0:
+                f0, w0 = _DIV[code].get(r["date"], (1.0, None))
+                _DIV[code][r["date"]] = (f0 * b / a, f"{w0 or ''}減資({r.get('ReasonforCapitalReduction', '')})")
     return _DIV[code].get(day.isoformat(), (1.0, None))
 
 
