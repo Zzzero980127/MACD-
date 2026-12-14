@@ -478,7 +478,8 @@ def _dip_now_push(user_id):
         import dip_alert
         text = dip_alert.now_report()
     except Exception as e:
-        text = f"📉 錯殺股名單產生失敗：{str(e)[:200]}"
+        text = ("📉 錯殺股名單這次沒抓到資料，通常是證交所／櫃買／Yahoo 網站一時連線不穩，"
+                f"請過幾分鐘再輸入「錯殺」一次。\n（技術訊息：{str(e)[:150]}）")
     line_bot_api.push_message(user_id, TextSendMessage(text=text))
 
 @handler.add(MessageEvent, message=TextMessage)
