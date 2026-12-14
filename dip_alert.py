@@ -32,6 +32,7 @@ LINE：「錯殺」看現在的名單；「錯殺買 代號 價格 [股數]」�
 import os
 import re
 import json
+import time
 import datetime
 import requests
 
@@ -67,12 +68,38 @@ def load_quality():
     return json.load(open(QUALITY_FILE, encoding="utf-8"))
 
 
+# 證交所／櫃買 OpenAPI 一次幾十萬 bytes，櫃買有時要十幾秒、傳到一半斷線 (IncompleteRead)。
+# 所以：失敗重試 3 次 (間隔 2、6 秒)；成功的結果在記憶體留 6 小時，重試都失敗時拿上次成功的舊資料頂著。
+_JSON_CACHE = {}
+JSON_TTL = 6 * 3600
+
+
+def get_json(url, params=None, tries=3, cache=False, sleep=time.sleep):
+    hit = _JSON_CACHE.get(url) if cache else None
+    if hit and time.time() - hit[0] < JSON_TTL:
+        return hit[1]
+    err = None
+    for i in range(tries):
+        try:
+            r = requests.get(url, params=params, headers=H, timeout=(10, 90))
+            r.raise_for_status()
+            data = r.json()
+            if cache:
+                _JSON_CACHE[url] = (time.time(), data)
+            return data
+        except Exception as e:
+            err = e
+            if i < tries - 1:
+                sleep(2 * 3 ** i)
+    if hit:
+        return hit[1]
+    raise err
+
+
 def yahoo_index():
     """加權指數一年收盤 → [(date, close)]"""
-    r = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII",
-                     params={"range": "1y", "interval": "1d"}, headers=H, timeout=30)
-    r.raise_for_status()
-    j = r.json()["chart"]["result"][0]
+    j = get_json("https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII",
+                 params={"range": "1y", "interval": "1d"})["chart"]["result"][0]
     return _series(j["timestamp"], j["indicators"]["quote"][0]["close"], j["meta"].get("gmtoffset", 28800))
 
 
@@ -106,20 +133,36 @@ def yahoo_spark(symbols):
     return out
 
 
-def fundamentals():
-    """{代號: {rev_m, rev_ytd, eps, season}}：證交所＋櫃買 OpenAPI 月營收、當季累計 EPS"""
-    out = {}
-    for url in ("https://openapi.twse.com.tw/v1/opendata/t187ap05_L",
-                "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"):
-        for r in requests.get(url, headers=H, timeout=60).json():
-            out.setdefault(r["公司代號"], {}).update(
-                rev_m=num(r.get("營業收入-去年同月增減(%)")), rev_ytd=num(r.get("累計營業收入-前期比較增減(%)")),
-                rev_month=r.get("資料年月"))
-    for url, code_k, eps_k in (("https://openapi.twse.com.tw/v1/opendata/t187ap14_L", "公司代號", "基本每股盈餘(元)"),
-                               ("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap14_O", "SecuritiesCompanyCode", "基本每股盈餘")):
-        for r in requests.get(url, headers=H, timeout=60).json():
-            out.setdefault(r.get(code_k), {}).update(eps=num(r.get(eps_k)), season=str(r.get("季別") or "").strip(),
-                                                     eps_year=str(r.get("年度") or r.get("Year") or "").strip())
+FUND_SOURCES = (("上市月營收", "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"),
+                ("上櫃月營收", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"),
+                ("上市 EPS", "https://openapi.twse.com.tw/v1/opendata/t187ap14_L"),
+                ("上櫃 EPS", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap14_O"))
+
+
+def fundamentals(fetch=None):
+    """{代號: {rev_m, rev_ytd, eps, season}}：證交所＋櫃買 OpenAPI 月營收、當季累計 EPS
+    某個來源重試後還是抓不到就跳過，名稱記在 out["_missing"]，名單最後會提醒 (不讓整份名單失敗)"""
+    fetch = fetch or (lambda u: get_json(u, cache=True))
+    out, missing = {}, []
+    for label, url in FUND_SOURCES:
+        try:
+            data = fetch(url)
+        except Exception:
+            missing.append(label)
+            continue
+        if "營收" in label:
+            for r in data:
+                out.setdefault(r["公司代號"], {}).update(
+                    rev_m=num(r.get("營業收入-去年同月增減(%)")), rev_ytd=num(r.get("累計營業收入-前期比較增減(%)")),
+                    rev_month=r.get("資料年月"))
+        else:
+            code_k, eps_k = ("公司代號", "基本每股盈餘(元)") if "上市" in label else ("SecuritiesCompanyCode", "基本每股盈餘")
+            for r in data:
+                out.setdefault(r.get(code_k), {}).update(eps=num(r.get(eps_k)), season=str(r.get("季別") or "").strip(),
+                                                         eps_year=str(r.get("年度") or r.get("Year") or "").strip())
+    if len(missing) == len(FUND_SOURCES):
+        raise RuntimeError("證交所、櫃買的營收／EPS 資料都抓不到（網站連線中斷），請過幾分鐘再試")
+    out["_missing"] = missing
     return out
 
 
@@ -220,7 +263,8 @@ def scan(quality, mkt_dd, spark=None, fund=None):
                      "tier": tier, "eps_yoy": eps_yoy, "rev_ytd": ytd, "rev_m": f.get("rev_m"),
                      "pe": price / year_eps if year_eps and year_eps > 0 else None, "warn": warn})
     rows.sort(key=lambda r: (r["tier"], bool(r["warn"]), -r["yield"]))
-    return rows, {"rule": n_rule, "A": sum(r["tier"] == "A" for r in rows), "B": sum(r["tier"] == "B" for r in rows)}
+    return rows, {"rule": n_rule, "A": sum(r["tier"] == "A" for r in rows), "B": sum(r["tier"] == "B" for r in rows),
+                  "missing": list(fund.get("_missing") or [])}
 
 
 def fmt_list(rows, stat, n=SHOW_N):
@@ -236,6 +280,8 @@ def fmt_list(rows, stat, n=SHOW_N):
         out.append("・" + " ".join(bits[:1]) + "｜" + "、".join(bits[1:]) + (f" ⚠️{'、'.join(r['warn'])}" if r["warn"] else ""))
     if not rows:
         out.append("（沒有營收、獲利沒變差的錯殺股）")
+    if stat.get("missing"):
+        out.append(f"⚠️ 這次{'、'.join(stat['missing'])}抓不到（網站連線中斷），相關股票暫時沒列入，過幾分鐘再試一次")
     return "\n".join(out)
 
 
@@ -541,6 +587,48 @@ def selftest():
     assert _line_command(store, "錯殺買錯誤", {}, sp) == LINE_HELP
     msg = run_daily(today=today, force=True, dry=True, idx_fn=lambda: idx_series(-0.25), scan_fn=sc, spark_fn=sp)
     assert "試跑" in msg and "1111" not in msg or True
+
+    # 下載中斷：重試成功、重試都失敗用舊資料、某個來源抓不到時名單照出並提醒
+    calls = {"n": 0}
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise requests.exceptions.ChunkedEncodingError("IncompleteRead(24186 bytes read, 478625 more expected)")
+            return [{"ok": 1}]
+    real_get = requests.get
+    requests.get = lambda *a, **k: _Resp()
+    try:
+        _JSON_CACHE.clear()
+        assert get_json("http://x", cache=True, sleep=lambda s: None) == [{"ok": 1}] and calls["n"] == 3
+        _JSON_CACHE["http://x"] = (0, [{"old": 1}])                  # 過期的舊資料
+        calls["n"] = -10
+        assert get_json("http://x", cache=True, sleep=lambda s: None) == [{"old": 1}]
+    finally:
+        requests.get = real_get
+        _JSON_CACHE.clear()
+
+    def flaky(url):
+        if "tpex" in url and "ap05" in url:
+            raise requests.exceptions.ChunkedEncodingError("IncompleteRead")
+        if "ap05" in url:
+            return [{"公司代號": "1111", "營業收入-去年同月增減(%)": "2", "累計營業收入-前期比較增減(%)": "5"}]
+        if "twse" in url:
+            return [{"公司代號": "1111", "基本每股盈餘(元)": "4.5", "季別": "3", "年度": "115"}]
+        return []
+    f2 = fundamentals(fetch=flaky)
+    assert f2["1111"]["eps"] == 4.5 and f2["_missing"] == ["上櫃月營收"], f2
+    rows, stat = scan(q, -0.22, spark={"1111.TW": hist(30.0)}, fund=f2)
+    assert "上櫃月營收抓不到" in fmt_list(rows, stat), fmt_list(rows, stat)
+    try:
+        fundamentals(fetch=lambda u: 1 / 0)
+        assert False
+    except RuntimeError as e:
+        assert "過幾分鐘" in str(e)
     print("✅ dip_alert selftest 通過")
 
 
