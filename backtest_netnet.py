@@ -60,8 +60,8 @@ def twse_prices(day):
     """證交所當天全市場收盤；不是交易日回傳 None"""
     if day in _PRICE_CACHE:
         return _PRICE_CACHE[day]
-    j = requests.get("https://www.twse.com.tw/exchangeReport/MI_INDEX", headers=H, timeout=60,
-                     params={"response": "json", "date": day.strftime("%Y%m%d"), "type": "ALLBUT0999"}).json()
+    j = nn.get_json("https://www.twse.com.tw/exchangeReport/MI_INDEX",
+                    params={"response": "json", "date": day.strftime("%Y%m%d"), "type": "ALLBUT0999"})
     tables = [t for t in j.get("tables", []) if "證券代號" in (t.get("fields") or []) and len(t.get("data", [])) > 500]
     out = None
     if j.get("stat") == "OK" and tables:
@@ -104,8 +104,8 @@ def last_close(code, day, max_back=10):
 
 
 def _tpex_prices(day):
-    j = requests.get("https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes", headers=H, timeout=60,
-                     params={"date": day.strftime("%Y/%m/%d"), "response": "json"}).json()
+    j = nn.get_json("https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",
+                    params={"date": day.strftime("%Y/%m/%d"), "response": "json"})
     t = (j.get("tables") or [{}])[0]
     f = t.get("fields") or []
     if not t.get("data") or "代號" not in f:

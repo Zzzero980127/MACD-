@@ -34,6 +34,7 @@
 import os
 import sys
 import json
+import time
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -152,10 +153,28 @@ def norm_code(v):
     return str(v).strip() if v is not None else ""
 
 
+JSON_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+
+
+def get_json(url, params=None, tries=3, timeout=(10, 90), sleep=time.sleep):
+    """抓 JSON，失敗重試 (間隔 2、6 秒)。
+    櫃買一包幾十萬 bytes，常傳到一半斷線 (ChunkedEncodingError / IncompleteRead)；
+    證交所連續查太快會回「因為安全性考量」的 HTML 網頁 (解析 JSON 失敗)，等幾秒就好"""
+    err = None
+    for i in range(tries):
+        try:
+            res = requests.get(url, params=params, timeout=timeout, headers=JSON_HEADERS)
+            res.raise_for_status()
+            return res.json()
+        except Exception as e:
+            err = e
+            if i < tries - 1:
+                sleep(2 * 3 ** i)
+    raise err
+
+
 def fetch_json(url):
-    res = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    res.raise_for_status()
-    return res.json()
+    return get_json(url)
 
 
 # =============================================================================
@@ -793,6 +812,47 @@ def selftest_periods():
     assert {c: t for c, (t, _) in got.items()} == {"N1": "可撿", "N2": "可撿"} and not ex, (got, ex)
     assert SCREEN_WARNINGS and "還沒更新" in SCREEN_WARNINGS[0], SCREEN_WARNINGS
     print("✅ selftest 4 (財報新舊、逾期未交) 通過")
+    selftest_retry()
+
+
+def selftest_retry():
+    """下載斷線、證交所回安全性網頁時要重試，不能整個失敗"""
+    class Res:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            if isinstance(self.data, Exception):
+                raise self.data
+            return self.data
+
+    calls, waits = [], []
+    replies = [requests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+               Res(ValueError("Expecting value")), Res({"stat": "OK"})]
+
+    def fake_get(url, **kw):
+        calls.append(url)
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    real = requests.get
+    requests.get = fake_get
+    try:
+        assert get_json("http://x", sleep=waits.append) == {"stat": "OK"} and len(calls) == 3 and waits == [2, 6]
+        replies[:] = [Res(ValueError("bad"))] * 3
+        try:
+            get_json("http://x", sleep=waits.append)
+            raise AssertionError("三次都失敗應該要報錯")
+        except ValueError:
+            pass
+    finally:
+        requests.get = real
+    print("✅ selftest 5 (下載斷線重試) 通過")
 
 
 def selftest_cache():
