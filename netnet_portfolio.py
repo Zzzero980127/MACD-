@@ -125,11 +125,9 @@ class Market:
 
 
 def _status_lists(m):
-    H = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-
     def get(url):
         try:
-            return nn.requests.get(url, headers=H, timeout=30).json()
+            return nn.get_json(url)
         except Exception as e:
             m.warnings.append(f"交易狀態資料抓不到：{url.rsplit('/', 1)[-1]} ({str(e)[:40]})")
             return []
