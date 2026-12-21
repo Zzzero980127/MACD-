@@ -76,6 +76,11 @@
   - 資料表：`dip_positions`、`dip_kv`（借用 `net_net.QuarterCache` 的連線），不碰 MACD、撿煙頭的表
   - 測試：`python dip_alert.py --selftest`；`python dip_alert.py` 印出現在名單（真實資料）
 
+## VIX 恐慌指數提醒（2026-12-21 新增）
+- `vix_alert.py`，`app.py` 的 `/vix-check` 觸發（cron-job.org 建議每天台灣時間 08:00，使用者要自己新增；也可每小時打，不會重複推；`?dry=1` 試跑、`?force=1` 緊急區同一天再推），LINE broadcast。資料 Yahoo `^VIX`，不用 FinMind
+- 區間（使用者指定）：< 20 不推；20～30 進區推一次；≥ 30 緊急，突破就推、之後每天推一次（≥ 40 標極度恐慌）；降回 20 以下推一次。往下要比門檻低 1 點（19、29、39）才算離開，避免來回跳
+- 資料表只有 `vix_kv`；LINE 輸入「VIX」「恐慌指數」看現在數字。測試：`python vix_alert.py --selftest`
+
 ## 撿煙頭待辦（依優先順序）
 1. ~~用真實資料確認上櫃財報（bs_O）有抓到、網頁沒有黃色警告~~（2026-12-03 完成：bs_O 893 筆，無警告）
 2. ~~加入地雷排除~~（2026-12-03 完成：質押、現金流、存貨應收打折；存貨跌價損失免費資料沒有，移到第 4 項）
