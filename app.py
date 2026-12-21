@@ -534,7 +534,7 @@ def handle_message(event):
 
     elif user_msg in ["錯殺", "錯殺股"]:
         threading.Thread(target=_dip_now_push, args=(event.source.user_id,), daemon=True).start()
-        line_bot_api.reply_message(event.reply_token, TextSendMessage(text="📉 錯殺股名單掃描中，約 20 秒後傳給你"))
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text="📉 錯殺股名單掃描中，約 20 秒後傳給你（換季後第一次會久一點）"))
 
     elif user_msg.startswith(("錯殺買", "錯殺賣", "錯殺持股")):
         # 錯殺股持股登記 (要放在單檔查詢前面)
