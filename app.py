@@ -472,6 +472,25 @@ def dip_check():
     threading.Thread(target=_dip_daily, args=(force,), daemon=True).start()
     return "✅ 錯殺股每日檢查已在後台啟動", 200
 
+# 📈 VIX 恐慌指數提醒：cron-job.org 建議每天台灣時間 08:00 打一次 (美股已收盤)，也可以每小時打 (不會重複推)。
+#    20～30 進區推一次、30 以上緊急每天推、降回 20 以下推一次。跟其他策略互相獨立。?dry=1 試跑；?force=1 緊急區同一天再推一次
+def _vix_check(force):
+    try:
+        import vix_alert
+        msg = vix_alert.run_check(push_fn=lambda t: line_bot_api.broadcast(TextSendMessage(text=t)), force=force)
+        print(f"✅ [VIX] {msg[:80]}", flush=True)
+    except Exception as e:
+        print(f"❌ [VIX] 失敗: {e}", flush=True)
+
+@app.route("/vix-check", methods=['GET', 'POST'])
+def vix_check():
+    force = request.args.get("force") == "1"
+    if request.args.get("dry") == "1":
+        import vix_alert
+        return vix_alert.run_check(dry=True), 200, {"Content-Type": "text/plain; charset=utf-8"}
+    threading.Thread(target=_vix_check, args=(force,), daemon=True).start()
+    return "✅ VIX 檢查已在後台啟動", 200
+
 def _dip_now_push(user_id):
     """LINE「錯殺」：抓資料要十幾秒，先回「掃描中」，算完再推給這個人"""
     try:
@@ -526,6 +545,14 @@ def handle_message(event):
             reply_msg = f"📉 錯殺股持股指令失敗：{str(e)[:200]}"
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
 
+    elif user_msg.upper() in ["VIX", "恐慌指數", "恐慌"]:
+        try:
+            import vix_alert
+            reply_msg = vix_alert.now_report()
+        except Exception as e:
+            reply_msg = f"📈 VIX 這次沒抓到資料，請過幾分鐘再試。（{str(e)[:150]}）"
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
     elif re.match(r'^\d{4}$', user_msg) or (len(user_msg) >= 2 and not user_msg.isdigit()):
         reply_msg = query_single_stock(user_msg)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
@@ -540,7 +567,8 @@ def handle_message(event):
             "5. 輸入「煙頭」：開啟撿煙頭選股網頁\n"
             "6. 撿煙頭實際持股：「煙頭買 4432 15.8 2000」登記買進 (股數可省略)、"
             "「煙頭賣 4432 18.5」登記賣出、「煙頭持股」查看\n"
-            "7. 輸入「錯殺」：大跌時被錯殺的好股票名單；「錯殺買 6261 62.2 5」登記買進、「錯殺賣 6261 80」、「錯殺持股」"
+            "7. 輸入「錯殺」：大跌時被錯殺的好股票名單；「錯殺買 6261 62.2 5」登記買進、「錯殺賣 6261 80」、「錯殺持股」\n"
+            "8. 輸入「VIX」或「恐慌指數」：看美股恐慌指數 (20～30 注意、30 以上緊急會自動推播)"
         )
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=hint))
 
