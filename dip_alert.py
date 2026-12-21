@@ -14,7 +14,10 @@
         A 錯殺：今年累計營收沒衰退、今年累計 EPS 沒比去年同期少
         B 小幅變差：累計營收衰退 ≤ 10%、EPS 衰退 ≤ 20%
         C 跌有理由：其他 (不列出)
-    另外標 ⚠️：配息率 > 100% (股利可能會砍)、最新月營收年減 > 10%
+        A 還要過「最新單季」這關 (2026-12-21)：累計 EPS 會被前幾季的一次性獲利撐高 (例：迅德 115Q3 累計 +338%，
+        但 Q3 單季 -0.02、去年同季 0.80)。最新單季虧損、或單季 EPS 比去年同季少超過 20% → 降為 B
+    另外標 ⚠️：配息率 > 100% (股利可能會砍)、最新月營收年減 > 10%、最新單季虧損或大減、
+        獲利疑似靠業外 (今年累計業外收入占稅前淨利 ≥ 30%；或某一季就占今年稅前淨利一半以上，而那季過半是業外)
 加碼 (回測 2005–2026 比過，見 dip_backtest/exit_sizing.py)：進入錯殺區先試單最多 3 檔 (add_signals.py：3 檔每種加碼訊號都 ≥ 2 檔)，
     這一波加權指數第一次出現 MACD 金叉 (DIF 由下往上穿過 DEA) 後補到 5 檔；每檔用閒錢的 1/5
 賣出 (登記的持股)：漲回買進時一年高點的 9 成，或持有滿 2 年
@@ -24,7 +27,8 @@
     (回測：固定 +30%/+50% 停利、賺了以後回落 10～15% 賣、跌破 5/20 日線賣都比較差，會把大漲的股票太早賣掉；
      最多抱 2 年比 1 年好)
 
-資料：Yahoo Finance (加權指數、個股一年收盤)、證交所／櫃買 OpenAPI (月營收、當季 EPS)，都不用 FinMind 額度。
+資料：Yahoo Finance (加權指數、個股一年收盤)、證交所／櫃買 OpenAPI (月營收、當季 EPS)；單季 EPS 與業外用 FinMind，
+    只查已經列入 A／B 的股票 (約 40 檔、每檔 1 次)，查過存在 dip_kv，同一季不再重查。
 cron：/dip-check 每個交易日台灣時間 17:00 以後打一次 (?dry=1 試跑不推播，?force=1 同一天重跑)
 LINE：「錯殺」看現在的名單；「錯殺買 代號 價格 [股數]」「錯殺賣 代號 [價格]」「錯殺持股」
 """
@@ -35,6 +39,7 @@ import json
 import time
 import datetime
 import requests
+from concurrent.futures import ThreadPoolExecutor
 
 import net_net as nn
 
@@ -44,6 +49,8 @@ PROBE, FULL = 3, 5                # 試單檔數、MACD 金叉後最多檔數
 SLOTS = 5
 TARGET, HOLD_DAYS = 0.90, 730
 MKT_STOP_DAYS, MKT_STOP_PCT = 60, 0.05
+Q_EPS_DROP = -20                  # 最新單季 EPS 比去年同季少超過 20% 就不能列 A (跟 B 的累計 EPS 門檻一致)
+NONOP_YTD, NONOP_Q = 0.30, 0.50   # 疑似靠業外：累計業外占稅前 ≥ 30%；或占全年一半以上的那一季，業外占 ≥ 50%
 SHOW_N = 10
 LINE_MAX_CHARS = 4800
 H = {"User-Agent": "Mozilla/5.0"}
@@ -166,9 +173,75 @@ def fundamentals(fetch=None):
     return out
 
 
+def fetch_quarters_one(code, period):
+    """FinMind 綜合損益表 (每季都是單季數字，不是累計)。period = "2026Q3"
+    回傳 {"period", "q": {"2026Q3": [EPS, 稅前淨利, 業外收支], ...}}；FinMind 還沒有這一季就回傳 None"""
+    rows = nn._finmind("TaiwanStockFinancialStatements", code, f"{int(period[:4]) - 1}-01-01")
+    names = {"EPS": 0, "PreTaxIncome": 1, "TotalNonoperatingIncomeAndExpense": 2}
+    q = {}
+    for r in rows:
+        if r["type"] in names:
+            y, m = r["date"][:4], int(r["date"][5:7])
+            q.setdefault(f"{y}Q{(m + 2) // 3}", [None, None, None])[names[r["type"]]] = r["value"]
+    return {"period": period, "q": q} if q.get(period, [None])[0] is not None else None
+
+
+_Q_CACHE = {}       # 沒有資料庫時 (本機) 至少同一次執行不重抓
+
+
+def load_quarters(periods, store=None, fetch_one=fetch_quarters_one):
+    """periods = {代號: "2026Q3"} → {代號: 單季資料}。同一季只抓一次；抓不到的不存，下次再試"""
+    saved = (store.kv_get("quarters") if store else None) or _Q_CACHE
+    got = {c: saved[c] for c, p in periods.items() if (saved.get(c) or {}).get("period") == p}
+    missing = [c for c in periods if c not in got]
+
+    def one(c):
+        try:
+            return c, fetch_one(c, periods[c])
+        except Exception as e:
+            print(f"⚠️ 錯殺股單季財報 {c}：{e}", flush=True)
+            return c, None
+    if missing:
+        with ThreadPoolExecutor(4) as ex:
+            new = {c: d for c, d in ex.map(one, missing) if d}
+        if new:
+            got.update(new)
+            merged = {**saved, **new}
+            _Q_CACHE.update(merged)
+            if store:
+                store.kv_set("quarters", merged)
+    return got
+
+
 # =============================================================================
 # 計算
 # =============================================================================
+def check_quarter(d, period):
+    """最新單季有沒有變差、獲利是不是疑似靠業外 → (單季變差 bool, [⚠️ 說明])"""
+    if not d:
+        return False, ["單季財報沒查到"]
+    year, s = int(period[:4]), int(period[-1])
+    now, prev = d["q"][period][0], (d["q"].get(f"{year - 1}Q{s}") or [None])[0]
+    bad, warn = False, []
+    if now <= 0:
+        bad = True
+        warn.append(f"Q{s}單季EPS {now:.2f}" + (f"（去年同季{prev:.2f}）" if prev is not None else ""))
+    elif prev and prev > 0 and (now / prev - 1) * 100 < Q_EPS_DROP:
+        bad = True
+        warn.append(f"Q{s}單季EPS{(now / prev - 1) * 100:+.0f}%")
+    ytd = [d["q"].get(f"{year}Q{i}") for i in range(1, s + 1)]
+    if all(x and x[1] is not None and x[2] is not None for x in ytd):
+        pre, non = sum(x[1] for x in ytd), sum(x[2] for x in ytd)
+        if pre > 0:
+            big = [i for i, x in enumerate(ytd, 1) if x[1] >= pre / 2 and x[2] >= x[1] * NONOP_Q]
+            if big:
+                i = big[0]
+                warn.append(f"疑似靠業外（Q{i}稅前獲利{min(ytd[i - 1][2] / ytd[i - 1][1], 1):.0%}是業外）")
+            elif non / pre >= NONOP_YTD:
+                warn.append(f"疑似靠業外（累計稅前獲利{min(non / pre, 1):.0%}是業外）")
+    return bad, warn
+
+
 def market_state(idx):
     closes = [c for _, c in idx]
     last_day, last = idx[-1]
@@ -222,8 +295,8 @@ def cap_now(m, st):
     return FULL if macd_since(m, st.get("start")) else PROBE
 
 
-def scan(quality, mkt_dd, spark=None, fund=None):
-    """回傳 (A+B 名單, 統計)"""
+def scan(quality, mkt_dd, spark=None, fund=None, quarters=None, store=None):
+    """回傳 (A+B 名單, 統計)。quarters：{代號: 季別} → 單季資料 的函式 (測試用假資料時傳入)"""
     stocks = quality["stocks"]
     spark = spark if spark is not None else yahoo_spark([v["sym"] for v in stocks.values()])
     fund = fund if fund is not None else fundamentals()
@@ -261,19 +334,27 @@ def scan(quality, mkt_dd, spark=None, fund=None):
             warn.append(f"當月營收{f['rev_m']:+.0f}%")
         rows.append({"code": code, "name": q.get("name") or "", "price": price, "hi": hi, "dd": dd, "yield": yld,
                      "tier": tier, "eps_yoy": eps_yoy, "rev_ytd": ytd, "rev_m": f.get("rev_m"),
+                     "period": f"{int(f['eps_year']) + 1911}Q{season}" if f.get("eps_year") and season else None,
                      "pe": price / year_eps if year_eps and year_eps > 0 else None, "warn": warn})
+    periods = {r["code"]: r["period"] for r in rows if r["period"]}
+    qs = (quarters or (lambda p: load_quarters(p, store)))(periods)
+    for r in rows:
+        bad, warn = check_quarter(qs.get(r["code"]), r["period"])
+        if bad:
+            r["tier"] = "B"
+        r["warn"] = warn + r["warn"]
     rows.sort(key=lambda r: (r["tier"], bool(r["warn"]), -r["yield"]))
     return rows, {"rule": n_rule, "A": sum(r["tier"] == "A" for r in rows), "B": sum(r["tier"] == "B" for r in rows),
                   "missing": list(fund.get("_missing") or [])}
 
 
 def fmt_list(rows, stat, n=SHOW_N):
-    out = [f"符合錯殺條件 {stat['rule']} 檔；營收獲利沒變差 A {stat['A']} 檔、小幅變差 B {stat['B']} 檔"]
+    out = [f"符合錯殺條件 {stat['rule']} 檔；營收獲利沒變差 A {stat['A']} 檔、小幅變差或最新一季轉差 B {stat['B']} 檔"]
     for r in rows[:n]:
         bits = [f"{r['tier']} {r['code']} {r['name']} {r['price']:g}", f"離高點{r['dd'] * 100:.0f}%",
                 f"殖利率{r['yield'] * 100:.1f}%"]
         if r["eps_yoy"] is not None:
-            bits.append(f"EPS{r['eps_yoy']:+.0f}%")
+            bits.append(f"累計EPS{r['eps_yoy']:+.0f}%")
         bits.append(f"累計營收{r['rev_ytd']:+.0f}%")
         if r["pe"]:
             bits.append(f"本益比{r['pe']:.0f}")
@@ -418,7 +499,7 @@ def run_daily(push_fn=None, today=None, force=False, dry=False, idx_fn=yahoo_ind
         if first and st["on"]:
             parts.append("ℹ️ 第一次執行：這一波大盤之前已經跌超過 20%，還沒回到 10% 以內，所以算在錯殺區")
         if st["on"] or (dry and dd <= -MKT_WARN):
-            rows, stat = (scan_fn or (lambda q, d: scan(q, d)))(quality, dd)
+            rows, stat = (scan_fn or (lambda q, d: scan(q, d, store=store)))(quality, dd)
             parts.append(fmt_list(rows, stat))
         if quality.get("year") != today.year:
             parts.append(f"⚠️ 好公司名單是 {quality.get('year')} 年產的，請在電腦跑 dip_backtest/build_quality.py 更新")
@@ -441,9 +522,14 @@ def now_report():
     """LINE「錯殺」：不管大盤跌多少，照規則列現在的名單"""
     idx = yahoo_index()
     m = market_state(idx)
-    rows, stat = scan(load_quality(), m["dd"])
+    store = open_store()
+    try:
+        rows, stat = scan(load_quality(), m["dd"], store=store)
+    finally:
+        if store:
+            store.qc.conn.close()
     return (f"📉 錯殺股名單（{m['day']} 收盤）\n{fmt_market(m, episode_from_history(idx))}\n\n{fmt_list(rows, stat)}\n\n"
-            "A＝營收、獲利沒變差；B＝小幅變差；⚠️ 要先看財報\n（規則篩選結果，不是投資建議）")[:LINE_MAX_CHARS]
+            "A＝營收、獲利沒變差；B＝小幅變差或最新一季轉差；⚠️ 要先看財報\n（規則篩選結果，不是投資建議）")[:LINE_MAX_CHARS]
 
 
 # =============================================================================
@@ -536,10 +622,12 @@ def selftest():
         "3333": {"sym": "3333.TWO", "name": "沒跌", "div_med": 3.0, "eps_prev": {"3": 4.0}}}}
     hist = lambda last, hi=60.0: [(D(2026, 1, 1) + datetime.timedelta(days=i), hi) for i in range(200)] + [(D(2026, 9, 1), last)]
     spark = {"1111.TW": hist(30.0), "2222.TW": hist(30.0), "3333.TWO": hist(58.0)}
-    fund = {"1111": {"eps": 4.5, "season": "3", "rev_ytd": 5.0, "rev_m": 2.0},
+    fund = {"1111": {"eps": 4.5, "season": "3", "eps_year": "115", "rev_ytd": 5.0, "rev_m": 2.0},
             "2222": {"eps": 1.0, "season": "3", "rev_ytd": -30.0, "rev_m": -40.0},
             "3333": {"eps": 4.5, "season": "3", "rev_ytd": 5.0, "rev_m": 2.0}}
-    rows, stat = scan(q, -0.22, spark, fund)
+    good_q = {"period": "2026Q3", "q": {"2025Q3": [1.3, 13, 0], "2026Q1": [1.5, 15, 1], "2026Q2": [1.5, 15, 1], "2026Q3": [1.5, 15, 1]}}
+    qf = lambda periods: {c: good_q for c in periods}
+    rows, stat = scan(q, -0.22, spark, fund, qf)
     assert [r["code"] for r in rows] == ["1111"] and rows[0]["tier"] == "A" and stat["rule"] == 2, (rows, stat)
     assert "1111 好股" in fmt_list(rows, stat)
     dif, dea = macd([100.0] * 40 + [90.0] * 10 + [100.0] * 5)
@@ -549,7 +637,7 @@ def selftest():
     assert cap_now(mm, {"on": False}) == 0
 
     globals()["load_quality"] = lambda: q
-    sc = lambda qq, dd: scan(qq, dd, spark, fund)
+    sc = lambda qq, dd: scan(qq, dd, spark, fund, qf)
     today = D(2026, 1, 1) + datetime.timedelta(days=249)
     sp = lambda syms: spark
     msg = run_daily(today=today, idx_fn=lambda: idx_series(-0.05), scan_fn=sc, spark_fn=sp)
@@ -622,13 +710,42 @@ def selftest():
         return []
     f2 = fundamentals(fetch=flaky)
     assert f2["1111"]["eps"] == 4.5 and f2["_missing"] == ["上櫃月營收"], f2
-    rows, stat = scan(q, -0.22, spark={"1111.TW": hist(30.0)}, fund=f2)
+    rows, stat = scan(q, -0.22, spark={"1111.TW": hist(30.0)}, fund=f2, quarters=qf)
     assert "上櫃月營收抓不到" in fmt_list(rows, stat), fmt_list(rows, stat)
     try:
         fundamentals(fetch=lambda u: 1 / 0)
         assert False
     except RuntimeError as e:
         assert "過幾分鐘" in str(e)
+
+    # 最新單季與業外 (迅德、宏泰、威健 115Q3 的真實數字，單位百萬)
+    def qd(prev, *ytd):
+        return {"period": "2026Q3", "q": {"2025Q3": [prev, 1, 0], **{f"2026Q{i}": list(x) for i, x in enumerate(ytd, 1)}}}
+    xunde = qd(0.80, (0.73, 37.1, 11.7), (2.79, 145.7, 84.8), (-0.02, 14.3, -35.9))
+    bad, w = check_quarter(xunde, "2026Q3")
+    assert bad and "Q3單季EPS -0.02（去年同季0.80）" in w[0] and "Q2稅前獲利58%是業外" in w[1], w
+    bad, w = check_quarter(qd(0.70, (0.82, 319.1, 45.6), (1.80, 622.6, 388.7), (0.55, 212.2, 9.5)), "2026Q3")
+    assert bad and "-21%" in w[0] and "業外" in w[1], w
+    assert check_quarter(qd(0.69, (1.52, 944, -107), (1.86, 1239, -207), (1.95, 1401, -259)), "2026Q3") == (False, [])
+    assert check_quarter(qd(1.0, (1, 10, 1), (1, 10, 1), (0.8, 10, 1)), "2026Q3") == (False, [])     # 剛好 -20% 不降級
+    bad, w = check_quarter(qd(1.0, (1, 10, 4), (1, 10, 4), (1, 10, 4)), "2026Q3")
+    assert not bad and "累計稅前獲利40%是業外" in w[0], w                                            # 業外只標 ⚠️、不降級
+    assert check_quarter(None, "2026Q3") == (False, ["單季財報沒查到"])
+    rows, stat = scan(q, -0.22, {"1111.TW": hist(30.0)}, fund, lambda p: {"1111": xunde})
+    assert rows[0]["tier"] == "B" and stat["A"] == 0 and stat["B"] == 1, rows
+    asked = []
+
+    def fake_one(code, period):
+        asked.append(code)
+        if code == "9":
+            raise RuntimeError("402")
+        return {"period": period, "q": {}}
+    for _ in range(2):
+        assert set(load_quarters({"8": "2026Q3", "9": "2026Q3"}, store, fake_one)) == {"8"}
+    assert sorted(asked) == ["8", "9", "9"], asked                  # 查到的不重查，失敗的下次再試
+    load_quarters({"8": "2026Q4"}, store, fake_one)
+    assert asked.count("8") == 2 and store.kv_get("quarters")["8"]["period"] == "2026Q4"             # 換季重查
+    _Q_CACHE.clear()
     print("✅ dip_alert selftest 通過")
 
 
