@@ -9,6 +9,7 @@
 
 錯殺名單規則 (和回測一樣)：
     好公司名單 dip_quality.json：前 5 個完整年度每年都配現金、日均成交 ≥ 1,000 萬 (每年在自己電腦重產一次)
+    排除 KY 股 (2026-12-22 使用者確認，跟撿煙頭一致：公司註冊在海外，財報和營運較難查證)
     股價比一年高點跌 ≥ 30%，而且跌得比大盤多；前 3 年股利中位數 ÷ 股價 ≥ 5%
     再用基本面分級 (這層回測沒驗證過，只是幫忙排除「跌有理由」的)：
         A 錯殺：今年累計營收沒衰退、今年累計 EPS 沒比去年同期少
@@ -302,6 +303,8 @@ def scan(quality, mkt_dd, spark=None, fund=None, quarters=None, store=None):
     fund = fund if fund is not None else fundamentals()
     rows, n_rule = [], 0
     for code, q in stocks.items():
+        if "KY" in (q.get("name") or "").upper():
+            continue
         s = spark.get(q["sym"])
         if not s or len(s) < 120:
             continue
@@ -630,6 +633,8 @@ def selftest():
     rows, stat = scan(q, -0.22, spark, fund, qf)
     assert [r["code"] for r in rows] == ["1111"] and rows[0]["tier"] == "A" and stat["rule"] == 2, (rows, stat)
     assert "1111 好股" in fmt_list(rows, stat)
+    ky = {"stocks": {"1111": {**q["stocks"]["1111"], "name": "好股-KY"}}}
+    assert scan(ky, -0.22, spark, fund, qf)[1]["rule"] == 0                 # KY 股不列入
     dif, dea = macd([100.0] * 40 + [90.0] * 10 + [100.0] * 5)
     assert dif[-1] > dea[-1]
     mm = {"cross_days": [D(2026, 3, 5)]}
